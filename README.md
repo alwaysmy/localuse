@@ -169,7 +169,9 @@ and will not work unmodified.
 
 ## Tray icon
 
-Start with `--tray` to get a notification-area icon (no cgo, no extra runtime):
+Start with `--tray` to get a notification-area icon (no cgo, no extra runtime).
+The icon is `assets/icon.ico` (9 sizes, 16–256 px); without that file the stock
+application icon is used.
 
 | Action | Result |
 |---|---|

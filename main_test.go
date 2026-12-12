@@ -1144,3 +1144,26 @@ func TestFilterLines(t *testing.T) {
 		t.Fatalf("case-sensitive should find nothing: %q", got)
 	}
 }
+
+func TestIconsAreShipped(t *testing.T) {
+	ico := filepath.Join("assets", "icon.ico")
+	info, err := os.Stat(ico)
+	if err != nil {
+		t.Fatalf("assets/icon.ico missing: %v", err)
+	}
+	if info.Size() < 2000 {
+		t.Fatalf("icon.ico looks empty (%d bytes)", info.Size())
+	}
+	raw, err := os.ReadFile(ico)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ICONDIR: reserved 0, type 1, at least one image.
+	if len(raw) < 6 || raw[0] != 0 || raw[1] != 0 || raw[2] != 1 || raw[3] != 0 {
+		t.Fatalf("not a valid .ico header: % x", raw[:6])
+	}
+	count := int(raw[4]) | int(raw[5])<<8
+	if count < 5 {
+		t.Fatalf("expected several sizes in the .ico, got %d", count)
+	}
+}

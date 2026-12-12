@@ -5,7 +5,9 @@ package main
 import (
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
@@ -37,6 +39,7 @@ var (
 	procSetForegroundWin = user32.NewProc("SetForegroundWindow")
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
 	procLoadIconW        = user32.NewProc("LoadIconW")
+	procLoadImageW       = user32.NewProc("LoadImageW")
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 	procSetWindowTextW   = user32.NewProc("SetWindowTextW")
@@ -182,7 +185,7 @@ func runTray(s *server, consoleURL string) {
 	trayHWND = hwnd
 	trayMutex.Unlock()
 
-	icon, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION
+	icon := loadTrayIcon(hInstance)
 
 	app.nid = notifyIconData{
 		hWnd:             hwnd,
@@ -222,6 +225,38 @@ func (a *trayApp) setTip() {
 	}
 	copy(a.nid.szTip[:], syscall.StringToUTF16(text))
 	copy(a.nid.szTip[:], append(syscall.StringToUTF16(text)[:len(syscall.StringToUTF16(text))-1], 0))
+}
+
+// loadTrayIcon prefers the shipped .ico so the notification area shows the
+// project mark; the stock application icon is only a fallback.
+func loadTrayIcon(hInstance uintptr) uintptr {
+	path, err := os.Executable()
+	if err == nil {
+		ico := filepath.Join(filepath.Dir(path), "assets", "icon.ico")
+		if ptr, utfErr := syscall.UTF16PtrFromString(ico); utfErr == nil {
+			const (
+				imageIcon      = 1
+				lrLoadFromFile = 0x00000010
+				lrDefaultSize  = 0x00000000
+			)
+			if h, _, _ := procLoadImageW.Call(hInstance, uintptr(unsafe.Pointer(ptr)),
+				imageIcon, 0, 0, lrLoadFromFile|lrDefaultSize); h != 0 {
+				return h
+			}
+			// An explicit small size gives the notification area a crisp 16 px.
+			if h, _, _ := procLoadImageW.Call(hInstance, uintptr(unsafe.Pointer(ptr)),
+				imageIcon, 16, 16, lrLoadFromFile); h != 0 {
+				return h
+			}
+		}
+	}
+	// Fallback: the generic application icon.
+	if h, _, lastErr := procLoadIconW.Call(0, 32512); h != 0 {
+		return h
+	} else {
+		log.Printf("tray: no icon available (%v)", lastErr)
+	}
+	return 0
 }
 
 func (a *trayApp) refreshTip() {
