@@ -58,6 +58,7 @@ type config struct {
 
 type server struct {
 	roots       []string
+	keyMu       sync.RWMutex
 	key         string
 	keyPath     string
 	auditPath   string
@@ -297,6 +298,59 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// currentKey returns the active URL key. It is mutable so the tray can rotate it
+// without a restart, which makes every request read it under the lock.
+func (s *server) currentKey() string {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	return s.key
+}
+
+// rotateKey writes a fresh key to the key file and switches the live value. Any
+// client registered with the old URL stops working immediately, which is the
+// point: it is the emergency "someone saw my URL" button.
+func (s *server) rotateKey() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	key := base64.RawURLEncoding.EncodeToString(raw)
+
+	dir := filepath.Dir(s.keyPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".key-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.WriteString(key + "\n"); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, s.keyPath); err != nil {
+		return "", err
+	}
+
+	s.keyMu.Lock()
+	s.key = key
+	s.keyMu.Unlock()
+	return key, nil
+}
+
 // resolveExisting resolves symlinks for the deepest existing ancestor of p and
 // re-appends the rest, so a not-yet-created file still gets a canonical parent.
 func resolveExisting(p string) string {
@@ -356,7 +410,8 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	got := strings.TrimPrefix(r.URL.Path, "/mcp/")
-	if len(got) != len(s.key) || subtle.ConstantTimeCompare([]byte(got), []byte(s.key)) != 1 {
+	key := s.currentKey()
+	if len(got) != len(key) || subtle.ConstantTimeCompare([]byte(got), []byte(key)) != 1 {
 		http.NotFound(w, r)
 		return
 	}
@@ -597,7 +652,7 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 	s.auditToolCall(p.Name, p.Arguments, duration, true, "")
 	text := out.Text
 	if s.settings != nil && s.settings.redactEnabled() {
-		masked, changed := redactText(text, s.key)
+		masked, changed := redactText(text, s.currentKey())
 		text = masked
 		if changed {
 			text += "\n\n[note: credential-shaped strings were redacted from this result]"

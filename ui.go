@@ -33,6 +33,7 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/workspaces/remove", u.handleWorkspaceRemove)
 	mux.HandleFunc("/ui/api/settings", u.handleSettings)
 	mux.HandleFunc("/ui/api/endpoint", u.handleEndpoint)
+	mux.HandleFunc("/ui/api/key/rotate", u.handleRotateKey)
 }
 
 type uiState struct {
@@ -82,7 +83,7 @@ func (u *localUI) state() uiState {
 		},
 		CardTools: s.settings.cardTools(),
 		Shell:     s.shell,
-		KeyMasked: maskKey(s.key),
+		KeyMasked: maskKey(s.currentKey()),
 	}
 	for _, t := range s.tools {
 		st.Tools = append(st.Tools, uiTool{
@@ -380,6 +381,23 @@ func (u *localUI) handleJobCancelAll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleRotateKey issues a new URL key. Every registered client stops working,
+// which is exactly what you want when a URL leaked.
+func (u *localUI) handleRotateKey(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, err := u.server.rotateKey(); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
+}
+
 // handleEndpoint returns the URLs the operator needs to paste into a client. The
 // key is included because that is the whole credential; this endpoint is only
 // reachable from loopback.
@@ -387,11 +405,12 @@ func (u *localUI) handleEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !guardUI(w, r) {
 		return
 	}
-	local := fmt.Sprintf("http://%s/mcp/%s", u.listenAddr, u.server.key)
+	key := u.server.currentKey()
+	local := fmt.Sprintf("http://%s/mcp/%s", u.listenAddr, key)
 	public := ""
 	if u.tunnels != nil {
 		if st := u.tunnels.Status(); st.Enabled && st.PublicURL != "" {
-			public = st.PublicURL + "/mcp/" + u.server.key
+			public = st.PublicURL + "/mcp/" + key
 		}
 	}
 	writeJSON(w, map[string]any{"local": local, "public": public})

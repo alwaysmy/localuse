@@ -460,6 +460,34 @@ try {
         Assert ($t -match "UTF-16LE") "no decode note: $t"
         Assert ($t -match "测试") "text was not decoded: $t"
     }
+    Check "key rotation invalidates the old URL" {
+        $before = (Get-Content (Join-Path $runtime "secret.key") -Raw).Trim()
+        $ping = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/mcp/$before" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"jsonrpc":"2.0","id":90,"method":"ping"}')) `
+            -ContentType "application/json" -TimeoutSec 10 -NoProxy
+        Assert ($ping.result -ne $null) "old key should work before rotation"
+
+        $r = Invoke-RestMethod -Uri "$base/ui/api/key/rotate" -Method Post `
+            -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 15 -NoProxy
+        Assert ($r.ok -eq $true) "rotate failed: $($r.error)"
+
+        $after = (Get-Content (Join-Path $runtime "secret.key") -Raw).Trim()
+        Assert ($after -ne $before) "key file was not rewritten"
+        Assert ($r.state.key_masked -ne "") "state did not report a masked key"
+
+        $code = 0
+        try {
+            Invoke-RestMethod -Uri "http://127.0.0.1:$Port/mcp/$before" -Method Post `
+                -Body ([System.Text.Encoding]::UTF8.GetBytes('{"jsonrpc":"2.0","id":91,"method":"ping"}')) `
+                -ContentType "application/json" -TimeoutSec 10 -NoProxy | Out-Null
+        } catch { $code = [int]$_.Exception.Response.StatusCode }
+        Assert ($code -eq 404) "old key should return 404 after rotation, got $code"
+
+        $ping2 = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/mcp/$after" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"jsonrpc":"2.0","id":92,"method":"ping"}')) `
+            -ContentType "application/json" -TimeoutSec 10 -NoProxy
+        Assert ($ping2.result -ne $null) "new key should work after rotation"
+    }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue
         Assert ($log -match '"tool":"shell_exec"') "shell_exec not audited"

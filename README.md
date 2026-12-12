@@ -156,7 +156,8 @@ and will not work unmodified.
 `/ui` (loopback only) is the operator console:
 
 - **Status bar** — running dot, uptime, tool count, shell, a single **Public: on/off**
-  switch for the tunnel, and **Copy MCP URL** (local or public, whichever exists).
+  switch for the tunnel, **Copy MCP URL** (local or public, whichever exists) and
+  **Reset key**.
 - **Server / Public access** side by side, then **Workspaces** (add/remove live),
   **Behaviour** (heredoc hint, outbound redaction), **Tools**, **Jobs**.
 - **Tools** are split: the configurable write/execute tools first, each with an
@@ -176,6 +177,8 @@ application icon is used.
 | Action | Result |
 |---|---|
 | Double-click, or menu → Open console… | opens `http://127.0.0.1:8787/ui` in the default browser |
+| Right-click → Copy MCP URL | copies the public URL when the tunnel is published, otherwise the loopback one |
+| Right-click → Reset URL key… | confirms, writes a new key to the file and switches live; every registered client breaks |
 | Right-click → Public access: off/ON | toggles the tunnel without touching the shell |
 | Right-click → Stop all running jobs | kills every running job's process tree |
 | Right-click → Quit | removes the icon and exits |
@@ -218,6 +221,9 @@ username/password in Everything → Tools → Options → HTTP Server.
 
 Read this before exposing it to the internet.
 
+- **Reset the key when it leaks.** `/ui` → **Reset key**, or the tray's **Reset URL key…**.
+  The old URL starts returning 404 immediately; re-register the custom app with the new
+  one. The key lives in `.runtime/secret.key`.
 - **The URL key is the only credential.** Anyone who obtains
   `.../mcp/<43-char-key>` can read, write and execute as your user. Treat it as a
   password: it must not appear in screenshots, issues or chat logs.

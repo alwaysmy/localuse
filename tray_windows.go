@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -40,6 +41,7 @@ var (
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
 	procLoadIconW        = user32.NewProc("LoadIconW")
 	procLoadImageW       = user32.NewProc("LoadImageW")
+	procMessageBoxW      = user32.NewProc("MessageBoxW")
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 	procSetWindowTextW   = user32.NewProc("SetWindowTextW")
@@ -72,9 +74,11 @@ const (
 	tpmBottomAlign = 0x0020
 
 	menuOpenConsole  = 1
-	menuToggleTunnel = 2
-	menuStopJobs     = 3
-	menuQuit         = 4
+	menuCopyURL      = 2
+	menuRotateKey    = 3
+	menuToggleTunnel = 4
+	menuStopJobs     = 5
+	menuQuit         = 6
 )
 
 type wndClassEx struct {
@@ -289,6 +293,10 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		switch wParam & 0xFFFF {
 		case menuOpenConsole:
 			openConsole()
+		case menuCopyURL:
+			copyEndpoint()
+		case menuRotateKey:
+			confirmRotateKey(hwnd)
 		case menuToggleTunnel:
 			toggleTunnel()
 		case menuStopJobs:
@@ -336,6 +344,9 @@ func showTrayMenu(hwnd uintptr) {
 	defer procDestroyMenu.Call(menu)
 
 	appendMenu(menu, mfString, menuOpenConsole, "Open console…")
+	appendMenu(menu, mfString, menuCopyURL, "Copy MCP URL")
+	appendMenu(menu, mfString, menuRotateKey, "Reset URL key…")
+	appendMenu(menu, mfSeparator, 0, "")
 	label := "Public access: off  (enable)"
 	if app != nil && app.tunnelOn {
 		label = "Public access: ON  (disable)"
@@ -357,6 +368,39 @@ func showTrayMenu(hwnd uintptr) {
 	procPostMessageW.Call(hwnd, 0, 0, 0)
 }
 
+// clipboardWrite puts text on the Windows clipboard through clip.exe. The value
+// being copied is an ASCII MCP URL, so the console code page does not matter,
+// and this avoids an unsafe uintptr-to-pointer conversion for GlobalLock.
+func clipboardWrite(text string) error {
+	cmd := exec.Command("clip")
+	cmd.Stdin = strings.NewReader(text)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("clip.exe: %w", err)
+	}
+	return nil
+}
+
+// notify shows a tray balloon; failures are irrelevant to the server.
+func (a *trayApp) notify(title, body string) {
+	const nimModify = 1
+	copy(a.nid.szInfoTitle[:], syscall.StringToUTF16(title))
+	copy(a.nid.szInfo[:], syscall.StringToUTF16(body))
+	a.nid.dwInfoFlags = 0x1                             // NIIF_INFO
+	a.nid.uFlags = nifMessage | nifIcon | nifTip | 0x10 // NIF_INFO
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&a.nid)))
+	a.nid.uFlags = nifMessage | nifIcon | nifTip
+}
+
+func (a *trayApp) notifyError(title, body string) {
+	const nimModify = 1
+	copy(a.nid.szInfoTitle[:], syscall.StringToUTF16(title))
+	copy(a.nid.szInfo[:], syscall.StringToUTF16(body))
+	a.nid.dwInfoFlags = 0x3 // NIIF_ERROR
+	a.nid.uFlags = nifMessage | nifIcon | nifTip | 0x10
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&a.nid)))
+	a.nid.uFlags = nifMessage | nifIcon | nifTip
+}
+
 func appendMenu(menu, flags, id uintptr, text string) {
 	var ptr uintptr
 	if text != "" {
@@ -376,6 +420,71 @@ func openConsole() {
 	}
 	// rundll32 avoids flashing a console window, which `cmd /c start` would.
 	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+}
+
+// endpointURL is the address a client should be registered with: the public one
+// when the tunnel is published, otherwise the loopback one.
+func (a *trayApp) endpointURL() string {
+	key := a.srv.currentKey()
+	if a.tunnelOn && a.srv.ui != nil && a.srv.ui.tunnels != nil {
+		if st := a.srv.ui.tunnels.Status(); st.Enabled && st.PublicURL != "" {
+			return st.PublicURL + "/mcp/" + key
+		}
+	}
+	if a.url != "" {
+		if i := strings.LastIndex(a.url, "/ui"); i > 0 {
+			return a.url[:i] + "/mcp/" + key
+		}
+	}
+	return "http://127.0.0.1:8787/mcp/" + key
+}
+
+func copyEndpoint() {
+	trayMutex.Lock()
+	app := trayAppRef
+	trayMutex.Unlock()
+	if app == nil || app.srv == nil {
+		return
+	}
+	url := app.endpointURL()
+	if err := clipboardWrite(url); err != nil {
+		log.Printf("tray: clipboard write failed: %v", err)
+		return
+	}
+	app.notify("MCP URL copied", url)
+}
+
+// confirmRotateKey asks first: rotating invalidates every client that was given
+// the old URL, including a Gemini custom app already registered with it.
+func confirmRotateKey(hwnd uintptr) {
+	const (
+		mbYesNo         = 0x00000004
+		mbIconWarning   = 0x00000030
+		mbSetForeground = 0x00010000
+		idYes           = 6
+	)
+	text, _ := syscall.UTF16PtrFromString("Every client using the current URL stops working immediately, " +
+		"including any Gemini custom app already registered with it.\r\n\r\nIssue a new key?")
+	title, _ := syscall.UTF16PtrFromString(serverName)
+	ret, _, _ := procMessageBoxW.Call(hwnd,
+		uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(title)),
+		mbYesNo|mbIconWarning|mbSetForeground)
+	if ret != idYes {
+		return
+	}
+
+	trayMutex.Lock()
+	app := trayAppRef
+	trayMutex.Unlock()
+	if app == nil || app.srv == nil {
+		return
+	}
+	if _, err := app.srv.rotateKey(); err != nil {
+		app.notifyError("Could not rotate the key", err.Error())
+		return
+	}
+	app.refreshTip()
+	app.notify("URL key reset", "Copy the new URL and update your client.")
 }
 
 func toggleTunnel() {

@@ -58,7 +58,7 @@ const uiPageHTML = `<!doctype html>
   .metric{display:flex;flex-direction:column;gap:1px}
   .metric-k{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg-faint)}
   .metric-v{font-family:var(--mono);font-size:13px}
-  .hero-actions{display:flex;align-items:center;gap:14px;justify-self:end}
+  .hero-actions{display:flex;align-items:center;gap:10px;justify-self:end;flex-wrap:wrap}
 
   /* ---- cards ---- */
   .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
@@ -171,6 +171,7 @@ const uiPageHTML = `<!doctype html>
         <span class="switch-title" id="funnel-label">Public access</span>
       </label>
       <button class="btn" id="btn-copy">Copy MCP URL</button>
+      <button class="btn btn-danger" id="btn-rotate" title="Invalidate the current URL for every client">Reset key</button>
     </div>
   </header>
 
@@ -481,6 +482,21 @@ async function toggleFunnel(on) {
   }
 }
 
+async function rotateKey() {
+  var ok = window.confirm('Every client using the current URL stops working immediately, ' +
+    'including any Gemini custom app already registered with it.
+
+Issue a new key?');
+  if (!ok) { return; }
+  var j = await post('/ui/api/key/rotate');
+  if (j.ok) {
+    toast('ws-msg', 'new key issued — copy the URL again', true);
+    await refresh();
+  } else {
+    toast('ws-msg', 'error: ' + (j.error || 'unknown'), false);
+  }
+}
+
 async function copyEndpoint() {
   var btn = $('btn-copy');
   try {
@@ -504,6 +520,7 @@ $('btn-ws-add').onclick = function () {
 };
 $('btn-cancel-all').onclick = cancelAll;
 $('btn-copy').onclick = copyEndpoint;
+$('btn-rotate').onclick = rotateKey;
 
 refresh();
 setInterval(refresh, 5000);
