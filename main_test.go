@@ -521,3 +521,39 @@ func TestNormalizeShellPathHandlesUppercaseDrive(t *testing.T) {
 		t.Fatalf("msys path = %q", got)
 	}
 }
+
+func TestWaitForJobOutputReturnsImmediatelyWhenUnreadBytesExist(t *testing.T) {
+	s := newTestServer(t)
+	args, _ := json.Marshal(map[string]any{"command": `Write-Output "already-written"`})
+	start, err := handleJobStart(context.Background(), s, args)
+	if err != nil {
+		t.Fatalf("job_start: %v", err)
+	}
+	jobID := ""
+	for _, f := range strings.Fields(start.Text) {
+		if strings.HasPrefix(f, "job-") && len(f) > 8 {
+			jobID = strings.Trim(f, `",`)
+			break
+		}
+	}
+	if jobID == "" {
+		t.Skip("could not parse job id")
+	}
+	// Let the process write and finish before the first poll.
+	time.Sleep(1500 * time.Millisecond)
+
+	zero := int64(0)
+	q, _ := json.Marshal(map[string]any{"job_id": jobID, "offset": zero, "err_offset": zero, "wait_ms": 10000})
+	begin := time.Now()
+	out, err := handleJobQuery(context.Background(), s, q)
+	if err != nil {
+		t.Fatalf("job_query: %v", err)
+	}
+	elapsed := time.Since(begin)
+	if elapsed > 3000*time.Millisecond {
+		t.Fatalf("job_query waited %v despite unread output being available", elapsed)
+	}
+	if !strings.Contains(out.Text, "already-written") {
+		t.Fatalf("output not returned: %q", out.Text)
+	}
+}

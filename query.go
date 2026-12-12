@@ -111,10 +111,18 @@ func waitForJobOutput(ctx context.Context, j *job, budget time.Duration, outOff,
 	if errOff != nil {
 		errStart = *errOff
 	}
-	// Seed with the current sizes so the first tick compares against "now",
-	// not against zero.
 	outSize := fileSize(j.OutPath)
 	errSize := fileSize(j.ErrPath)
+
+	// Fast path: there is already unread output relative to the caller's offset,
+	// so waiting would just delay the reply. This is the common case when
+	// job_start is followed by job_query after the process already wrote.
+	if outOff != nil && outSize > outStart {
+		return
+	}
+	if errOff != nil && errSize > errStart {
+		return
+	}
 
 	deadline := time.Now().Add(budget)
 	ticker := time.NewTicker(100 * time.Millisecond)

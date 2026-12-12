@@ -43,20 +43,13 @@ func (s *server) resolvePath(p string) (string, error) {
 	probe := abs
 	var suffix []string
 	for {
-		info, err := os.Lstat(probe)
-		if err == nil {
-			// A dangling symlink (or junction) resolves to nothing, so its real
-			// target cannot be verified. Refusing here is what stops
-			// `link/pwn.txt` from creating files outside the workspace.
-			if info.Mode()&os.ModeSymlink != 0 {
-				if _, evalErr := filepath.EvalSymlinks(probe); evalErr != nil {
-					return "", errf("invalid_path",
-						"%q is a symlink whose target does not exist (%v); refusing to follow it", p, evalErr)
-				}
-			}
+		if _, err := os.Lstat(probe); err == nil {
+			// probe exists on disk. A dangling symlink, a broken junction or any
+			// other unreadable reparse point resolves to nothing, so its real
+			// target cannot be verified. That case is caught by the unconditional
+			// EvalSymlinks below; here we only need to stop walking.
 			break
-		}
-		if !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) {
 			return "", errf("invalid_path", "cannot inspect %q: %v", p, err)
 		}
 		parent := filepath.Dir(probe)
@@ -67,11 +60,12 @@ func (s *server) resolvePath(p string) (string, error) {
 		probe = parent
 	}
 
-	real := probe
-	if resolved, err := filepath.EvalSymlinks(probe); err == nil {
-		real = resolved
-	} else if !os.IsNotExist(err) {
-		return "", errf("invalid_path", "cannot resolve %q: %v", p, err)
+	// probe is known to exist, so any error here (including ErrNotExist from a
+	// dangling link) means the path cannot be trusted. Never swallow it.
+	real, err := filepath.EvalSymlinks(probe)
+	if err != nil {
+		return "", errf("invalid_path",
+			"cannot resolve %q (%v); a dangling or invalid link is refused rather than followed", p, err)
 	}
 	for _, part := range suffix {
 		real = filepath.Join(real, part)
