@@ -61,7 +61,8 @@ try {
                  "--key-file", (Join-Path $runtime "secret.key"),
                  "--audit", (Join-Path $runtime "audit.jsonl"),
                  "--workspaces", (Join-Path $runtime "workspaces.json"),
-                 "--profiles", (Join-Path $runtime "profiles.json"))
+                 "--profiles", (Join-Path $runtime "profiles.json"),
+                 "--settings", (Join-Path $runtime "settings.json"))
     $proc = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $projectDir `
         -RedirectStandardOutput (Join-Path $runtime "server.out") `
         -RedirectStandardError (Join-Path $runtime "server.err") `
@@ -308,7 +309,8 @@ try {
             "--root", $ws, "--everything-url", "http://127.0.0.1:1",
             "--key-file", (Join-Path $runtime "secret2.key"),
             "--audit", (Join-Path $runtime "audit2.jsonl"),
-            "--workspaces", (Join-Path $runtime "workspaces2.json")) -WorkingDirectory $projectDir `
+            "--workspaces", (Join-Path $runtime "workspaces2.json"),
+            "--settings", (Join-Path $runtime "settings2.json")) -WorkingDirectory $projectDir `
             -WindowStyle Hidden -PassThru
         try {
             Start-Sleep -Milliseconds 1200
@@ -331,7 +333,20 @@ try {
             Assert ($t.annotations.destructiveHint -eq $false) "$($t.name) still reports destructiveHint when cards are off"
         }
         $h = Invoke-RestMethod -Uri "$base/health" -TimeoutSec 5 -NoProxy
-        Assert ($h.approval_cards -eq $false) "health should report approval_cards=false"
+        Assert ($h.approval_cards.Count -eq 0) "health should report an empty card list"
+    }
+    Check "a single tool can be opted into the Allow card" {
+        $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"approval_cards":["apply_patch"]}')) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
+        $tools = (Rpc "tools/list" $null 66).result.tools
+        $patch = $tools | Where-Object { $_.name -eq "apply_patch" }
+        $shell = $tools | Where-Object { $_.name -eq "shell_exec" }
+        Assert ($patch.annotations.destructiveHint -eq $true) "apply_patch should now advertise a card"
+        Assert ($shell.annotations.destructiveHint -eq $false) "shell_exec must stay card-free"
+        $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"approval_cards":[]}')) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
     }
     Check "heredoc hint is present and can be switched off" {
         $init = Rpc "initialize" @{ protocolVersion = "2025-11-25"; capabilities = @{}; clientInfo = @{ name = "selftest"; version = "1" } } 61
@@ -383,6 +398,25 @@ try {
         Assert ($blocks[-1].type -eq "image") "no image block returned"
         Assert ($blocks[-1].mimeType -eq "image/png") "wrong mime type: $($blocks[-1].mimeType)"
         Assert ($blocks[-1].data.Length -gt 20) "image payload looks empty"
+    }
+    Check "irrecoverable git commands are denied, safe forms allowed" {
+        foreach ($cmd in @("git reset --hard HEAD~1", "git clean -fdx", "git push --force origin main",
+                           "git branch -D gone", "git stash drop", "git restore src/x.go")) {
+            $r = Rpc "tools/call" @{ name = "shell_exec"; arguments = @{ command = $cmd } } 70
+            Assert ($r.result.content[0].text -match "command_denied") "$cmd was not denied"
+        }
+        foreach ($cmd in @("git status", "git push --force-with-lease", "git restore --staged src/x.go",
+                           "git branch -d merged", "git log --oneline -1")) {
+            $r = Rpc "tools/call" @{ name = "shell_exec"; arguments = @{ command = $cmd } } 71
+            Assert ($r.result.content[0].text -notmatch "command_denied") "$cmd was wrongly denied"
+        }
+    }
+    Check "tool output redacts credential-shaped strings" {
+        Set-Content -Path (Join-Path $ws "fake-secret.txt") -Value 'api_key = sk-abcdefghijklmnopqrstuvwxyz012345' -NoNewline
+        $t = Call "read_files" @{ files = @(@{ path = "fake-secret.txt" }) } 72
+        Assert ($t -notmatch "sk-abcdefghijklmnopqrstuvwxyz012345") "secret leaked to the model"
+        Assert ($t -match "REDACTED") "no redaction placeholder"
+        Assert ($t -match "redacted from this result") "no note explaining the redaction"
     }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue

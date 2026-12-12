@@ -95,7 +95,7 @@ func (t *toolSpec) describe(s *server) string {
 func (t *toolSpec) Annotations(s *server) map[string]any {
 	destructive := t.Destructive
 	openWorld := t.OpenWorld
-	if s != nil && s.settings != nil && !s.settings.cardsEnabled() {
+	if s == nil || s.settings == nil || !s.settings.cardsFor(t.Name) {
 		destructive = false
 		openWorld = false
 	}

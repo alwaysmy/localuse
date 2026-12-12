@@ -1,37 +1,187 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
 	"sync/atomic"
 )
 
-// runtimeSettings are operator switches the local console can flip live. They
-// affect what the model sees, so they are read on every request rather than
-// captured at startup.
+// runtimeSettings are the operator switches the local console can flip live.
+// They are persisted to a JSON file so a restart does not undo them.
 type runtimeSettings struct {
-	// approvalCards: when false (the default) annotations tell clients that no
-	// tool is destructive, which suppresses the client-side Allow/Deny card.
-	// Destructive commands are still stopped by the command guard and delete
-	// hook; this only controls the *card*.
-	approvalCards atomic.Bool
-	// heredocHint adds the "write a file instead of a heredoc" rule to the
-	// instructions and to the shell tool description. Turn it off to observe
-	// how the model behaves without the hint.
-	heredocHint atomic.Bool
+	mu    sync.RWMutex
+	cards map[string]bool // tool names that should advertise destructiveHint
+	file  string
+
+	heredoc atomic.Bool
+	// redactOutput masks credential-shaped strings in tool results before they
+	// leave the machine. Off means the model sees raw file content.
+	redactOutput atomic.Bool
 }
 
-func newRuntimeSettings(approvalCards, heredocHint bool) *runtimeSettings {
-	rs := &runtimeSettings{}
-	rs.approvalCards.Store(approvalCards)
-	rs.heredocHint.Store(heredocHint)
-	return rs
+// cardWildcard turns every destructive tool's card on.
+const cardWildcard = "*"
+
+func newRuntimeSettings(file string) *runtimeSettings {
+	return &runtimeSettings{cards: map[string]bool{}, file: file}
 }
 
-func (rs *runtimeSettings) cardsEnabled() bool {
-	return rs != nil && rs.approvalCards.Load()
+type settingsDocument struct {
+	ApprovalCards []string `json:"approval_cards"`
+	HeredocHint   *bool    `json:"heredoc_hint,omitempty"`
+	RedactOutput  *bool    `json:"redact_output,omitempty"`
+}
+
+// loadSettings reads the persisted switches, falling back to the given seed when
+// the file does not exist yet (first run).
+func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool) (*runtimeSettings, error) {
+	rs := newRuntimeSettings(path)
+	rs.heredoc.Store(seedHeredoc)
+	rs.redactOutput.Store(seedRedact)
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, name := range seedCards {
+			if name != "" {
+				rs.cards[name] = true
+			}
+		}
+		if saveErr := rs.save(); saveErr != nil {
+			return rs, saveErr
+		}
+		return rs, nil
+	}
+
+	var doc settingsDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	for _, name := range doc.ApprovalCards {
+		if name != "" {
+			rs.cards[name] = true
+		}
+	}
+	if doc.HeredocHint != nil {
+		rs.heredoc.Store(*doc.HeredocHint)
+	}
+	if doc.RedactOutput != nil {
+		rs.redactOutput.Store(*doc.RedactOutput)
+	}
+	return rs, nil
+}
+
+func (rs *runtimeSettings) save() error {
+	if rs == nil || rs.file == "" {
+		return nil
+	}
+	doc := settingsDocument{
+		ApprovalCards: rs.cardTools(),
+		HeredocHint:   boolPtr(rs.heredoc.Load()),
+		RedactOutput:  boolPtr(rs.redactOutput.Load()),
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(rs.file), 0o700); err != nil {
+		return err
+	}
+	tmp := rs.file + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, rs.file)
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// cardsFor reports whether this tool should advertise destructiveHint.
+func (rs *runtimeSettings) cardsFor(tool string) bool {
+	if rs == nil {
+		return false
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return rs.cards[cardWildcard] || rs.cards[tool]
+}
+
+// cardTools lists the tools with a card, sorted; the wildcard is included as-is.
+func (rs *runtimeSettings) cardTools() []string {
+	if rs == nil {
+		return nil
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	out := make([]string, 0, len(rs.cards))
+	for name := range rs.cards {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// setCards replaces the set wholesale, which is what the console sends.
+func (rs *runtimeSettings) setCards(names []string) error {
+	if rs == nil {
+		return nil
+	}
+	next := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name != "" {
+			next[name] = true
+		}
+	}
+	rs.mu.Lock()
+	prev := rs.cards
+	rs.cards = next
+	rs.mu.Unlock()
+	if err := rs.save(); err != nil {
+		rs.mu.Lock()
+		rs.cards = prev
+		rs.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) redactEnabled() bool {
+	return rs == nil || rs.redactOutput.Load()
+}
+
+func (rs *runtimeSettings) setRedact(on bool) error {
+	if rs == nil {
+		return nil
+	}
+	prev := rs.redactOutput.Load()
+	rs.redactOutput.Store(on)
+	if err := rs.save(); err != nil {
+		rs.redactOutput.Store(prev)
+		return err
+	}
+	return nil
 }
 
 func (rs *runtimeSettings) heredocEnabled() bool {
-	return rs != nil && rs.heredocHint.Load()
+	return rs != nil && rs.heredoc.Load()
+}
+
+func (rs *runtimeSettings) setHeredoc(on bool) error {
+	if rs == nil {
+		return nil
+	}
+	prev := rs.heredoc.Load()
+	rs.heredoc.Store(on)
+	if err := rs.save(); err != nil {
+		rs.heredoc.Store(prev)
+		return err
+	}
+	return nil
 }
 
 // heredocRule is the instruction text added when the hint is on. The rule exists

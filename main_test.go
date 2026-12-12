@@ -33,12 +33,13 @@ func newTestServer(t *testing.T) *server {
 		t.Fatal(err)
 	}
 	s := &server{
-		roots:   []string{root},
-		key:     "test-key",
-		keyPath: keyPath,
-		audit:   audit,
-		jobs:    jobs,
-		shell:   "pwsh",
+		roots:    []string{root},
+		settings: newRuntimeSettings(""),
+		key:      "test-key",
+		keyPath:  keyPath,
+		audit:    audit,
+		jobs:     jobs,
+		shell:    "pwsh",
 	}
 	s.tools = buildTools("pwsh", false)
 	s.toolsByName = map[string]*toolSpec{}
@@ -779,11 +780,8 @@ func TestAnnotationsHonourApprovalToggle(t *testing.T) {
 	s := newTestServer(t)
 	tool := &toolSpec{Name: "x", Destructive: true, OpenWorld: true}
 
-	s.settings = newRuntimeSettings(true, true)
-	if got := tool.Annotations(s); got["destructiveHint"] != true {
-		t.Fatalf("cards on: destructiveHint = %v", got["destructiveHint"])
-	}
-	s.settings = newRuntimeSettings(false, true)
+	// No cards configured: everything that is destructive reports false.
+	s.settings = newRuntimeSettings("")
 	got := tool.Annotations(s)
 	if got["destructiveHint"] != false || got["openWorldHint"] != false {
 		t.Fatalf("cards off should clear destructive/openWorld, got %v", got)
@@ -791,13 +789,75 @@ func TestAnnotationsHonourApprovalToggle(t *testing.T) {
 	if got["readOnlyHint"] != false {
 		t.Fatal("readOnlyHint must not change")
 	}
+
+	// Opting one tool in must not affect the others.
+	s.settings = newRuntimeSettings("")
+	if err := s.settings.setCards([]string{"x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tool.Annotations(s); got["destructiveHint"] != true {
+		t.Fatalf("opted-in tool should report destructive, got %v", got["destructiveHint"])
+	}
+	other := &toolSpec{Name: "y", Destructive: true}
+	if got := other.Annotations(s); got["destructiveHint"] != false {
+		t.Fatalf("other tool should stay card-free, got %v", got["destructiveHint"])
+	}
+}
+
+func TestSettingsPersistAcrossReload(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "settings.json")
+	rs, err := loadSettings(file, []string{"apply_patch"}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rs.cardsFor("apply_patch") || rs.cardsFor("shell_exec") {
+		t.Fatalf("initial cards wrong: %v", rs.cardTools())
+	}
+	if err := rs.setCards([]string{"shell_exec"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rs.setHeredoc(false); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := loadSettings(file, nil, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.cardsFor("apply_patch") {
+		t.Fatal("apply_patch card should have been cleared")
+	}
+	if !reloaded.cardsFor("shell_exec") {
+		t.Fatal("shell_exec card should have been persisted")
+	}
+	if reloaded.heredocEnabled() {
+		t.Fatal("heredoc toggle should have been persisted as off")
+	}
+}
+
+func TestSettingsWildcardCardsEveryTool(t *testing.T) {
+	rs := newRuntimeSettings("")
+	if err := rs.setCards([]string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"apply_patch", "shell_exec", "job_start", "anything"} {
+		if !rs.cardsFor(name) {
+			t.Fatalf("wildcard should cover %q", name)
+		}
+	}
 }
 
 func TestInstructionsToggleHeredocHint(t *testing.T) {
 	s := newTestServer(t)
-	s.settings = newRuntimeSettings(false, true)
+	s.settings = newRuntimeSettings("")
+	if err := s.settings.setHeredoc(true); err != nil {
+		t.Fatal(err)
+	}
 	withHint := s.instructions()
-	s.settings = newRuntimeSettings(false, false)
+	if err := s.settings.setHeredoc(false); err != nil {
+		t.Fatal(err)
+	}
 	withoutHint := s.instructions()
 	if !strings.Contains(withHint, "here-string") {
 		t.Fatal("hint on: expected a here-string note")
@@ -814,7 +874,6 @@ func TestInstructionsToggleHeredocHint(t *testing.T) {
 
 func TestReadImageReturnsImageBlock(t *testing.T) {
 	s := newTestServer(t)
-	s.settings = newRuntimeSettings(false, true)
 	// 1x1 PNG.
 	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
 		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
@@ -861,5 +920,109 @@ func TestReadImageRejectsPathOutsideWorkspace(t *testing.T) {
 	args, _ := json.Marshal(map[string]any{"path": `C:\Windows\win.ini`})
 	if _, err := handleReadImage(context.Background(), s, args); err == nil {
 		t.Fatal("path outside the workspace must be rejected")
+	}
+}
+
+func TestGitDenyPatterns(t *testing.T) {
+	g := newCommandGuard(nil, true)
+	denied := []string{
+		`git reset --hard HEAD~3`,
+		`git checkout -- .`,
+		`git checkout -f`,
+		`git restore src/main.go`,
+		`git clean -fdx`,
+		`git push --force origin main`,
+		`git push -f`,
+		`git branch -D feature`,
+		`git stash drop`,
+		`git stash clear`,
+		`git update-ref -d refs/heads/x`,
+	}
+	for _, c := range denied {
+		if te := g.check(c); te == nil {
+			t.Errorf("%q should be denied", c)
+		}
+	}
+	allowed := []string{
+		`git push --force-with-lease origin main`,
+		`git restore --staged src/main.go`,
+		`git status`,
+		`git diff`,
+		`git log --oneline -5`,
+		`git checkout main`,
+		`git branch -d merged-branch`,
+		`git stash list`,
+	}
+	for _, c := range allowed {
+		if te := g.check(c); te != nil {
+			t.Errorf("%q should be allowed, got %v", c, te)
+		}
+	}
+}
+
+func TestRedactTextMasksCredentials(t *testing.T) {
+	cases := map[string]string{
+		"key=sk-abcdefghijklmnopqrstuvwxyz0123": "sk-",
+		"AKIAABCDEFGHIJKLMNOP":                  "AKIA",
+		"token: abcdefgh1234":                   "abcdefgh1234",
+		"password = hunter2":                    "hunter2",
+		"postgres://user:pass@host:5432/db":     "user:pass",
+	}
+	for input, secret := range cases {
+		out, changed := redactText(input, "")
+		if !changed {
+			t.Fatalf("%q was not redacted", input)
+		}
+		if strings.Contains(out, secret) {
+			t.Fatalf("%q still contains %q: %q", input, secret, out)
+		}
+		if !strings.Contains(out, "[REDACTED]") {
+			t.Fatalf("%q has no placeholder: %q", input, out)
+		}
+	}
+}
+
+func TestRedactTextMasksPrivateKeyBlocks(t *testing.T) {
+	pem := "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAsecretbodyAAAA\n-----END OPENSSH PRIVATE KEY-----"
+	out, changed := redactText(pem, "")
+	if !changed || strings.Contains(out, "AAAAsecretbodyAAAA") {
+		t.Fatalf("PEM body leaked: %q", out)
+	}
+}
+
+func TestRedactTextMasksOwnKey(t *testing.T) {
+	own := "H6uS3FZtfnU6RQVgvc74pykdzUNADkCe49_y1sicN2o"
+	out, changed := redactText("url is /mcp/"+own, own)
+	if !changed || strings.Contains(out, own) {
+		t.Fatalf("own key leaked: %q", out)
+	}
+}
+
+func TestRedactTextLeavesOrdinaryTextAlone(t *testing.T) {
+	plain := "func main() { fmt.Println(\"hello\") }\n// token budget: 4096"
+	out, changed := redactText(plain, "")
+	if changed {
+		t.Fatalf("ordinary code was modified: %q", out)
+	}
+}
+
+func TestSettingsRedactTogglePersists(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "s.json")
+	rs, err := loadSettings(file, nil, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rs.redactEnabled() {
+		t.Fatal("redaction should default to on")
+	}
+	if err := rs.setRedact(false); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := loadSettings(file, nil, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.redactEnabled() {
+		t.Fatal("redaction toggle did not persist")
 	}
 }

@@ -44,6 +44,7 @@ type uiState struct {
 	Jobs       []jobSummary     `json:"jobs"`
 	Profiles   []string         `json:"profiles"`
 	Settings   map[string]bool  `json:"settings"`
+	CardTools  []string         `json:"card_tools"`
 }
 
 type uiTool struct {
@@ -51,6 +52,7 @@ type uiTool struct {
 	ReadOnly    bool   `json:"read_only"`
 	Destructive bool   `json:"destructive"`
 	OpenWorld   bool   `json:"open_world"`
+	Card        bool   `json:"card"`
 	Description string `json:"description"`
 }
 
@@ -71,9 +73,10 @@ func (u *localUI) state() uiState {
 		Roots:      s.currentRoots(),
 		Workspaces: s.workspaces.list(),
 		Settings: map[string]bool{
-			"approval_cards": s.settings != nil && s.settings.cardsEnabled(),
-			"heredoc_hint":   s.settings != nil && s.settings.heredocEnabled(),
+			"heredoc_hint":  s.settings != nil && s.settings.heredocEnabled(),
+			"redact_output": s.settings == nil || s.settings.redactEnabled(),
 		},
+		CardTools: s.settings.cardTools(),
 		Shell:     s.shell,
 		KeyMasked: maskKey(s.key),
 	}
@@ -83,7 +86,8 @@ func (u *localUI) state() uiState {
 			ReadOnly:    t.ReadOnly,
 			Destructive: t.Destructive,
 			OpenWorld:   t.OpenWorld,
-			Description: firstSentence(t.Description),
+			Card:        t.Destructive && s.settings.cardsFor(t.Name),
+			Description: firstSentence(t.describe(s)),
 		})
 	}
 	sort.Slice(st.Tools, func(i, j int) bool { return st.Tools[i].Name < st.Tools[j].Name })
@@ -293,16 +297,32 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var req map[string]bool
+	var req struct {
+		ApprovalCards *[]string `json:"approval_cards"`
+		HeredocHint   *bool     `json:"heredoc_hint"`
+		RedactOutput  *bool     `json:"redact_output"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
 		return
 	}
-	if v, ok := req["approval_cards"]; ok {
-		u.server.settings.approvalCards.Store(v)
+	if req.ApprovalCards != nil {
+		if err := u.server.settings.setCards(*req.ApprovalCards); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
-	if v, ok := req["heredoc_hint"]; ok {
-		u.server.settings.heredocHint.Store(v)
+	if req.HeredocHint != nil {
+		if err := u.server.settings.setHeredoc(*req.HeredocHint); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.RedactOutput != nil {
+		if err := u.server.settings.setRedact(*req.RedactOutput); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
 }
@@ -381,15 +401,16 @@ var uiTemplate = template.Must(template.New("ui").Parse(`<!doctype html>
 <section>
   <h2>Model behaviour</h2>
   <div class="row">
-    <label><input type="checkbox" id="opt-approval"> Allow/Deny cards</label>
     <label><input type="checkbox" id="opt-heredoc"> Heredoc hint</label>
+    <label><input type="checkbox" id="opt-redact"> Redact credentials in tool output</label>
     <span class="muted">changes apply to the next request, no restart</span>
   </div>
 </section>
 
 <section>
   <h2>Tools</h2>
-  <table id="tools"><thead><tr><th>Name</th><th>Hints</th><th>Purpose</th></tr></thead><tbody></tbody></table>
+  <table id="tools"><thead><tr><th>Name</th><th>Hints</th><th>Allow card</th><th>Purpose</th></tr></thead><tbody></tbody></table>
+  <div class="muted" style="margin-top:6px">Checking a destructive tool makes the client ask before running it. Read-only tools never ask.</div>
 </section>
 
 <section>
@@ -458,8 +479,8 @@ async function refresh() {
     wsBody.appendChild(tr);
   }
   if (s.settings) {
-    $('opt-approval').checked = !!s.settings.approval_cards;
     $('opt-heredoc').checked = !!s.settings.heredoc_hint;
+    $('opt-redact').checked = s.settings.redact_output !== false;
   }
 
   const toolBody = $('tools').querySelector('tbody');
@@ -470,7 +491,18 @@ async function refresh() {
     nameCell.appendChild(el('code', t.name));
     const hintCell = el('td');
     hintCell.innerHTML = hints(t);
-    tr.append(nameCell, hintCell, el('td', t.description || '', 'muted'));
+    const cardCell = el('td');
+    if (t.destructive) {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!t.card;
+      cb.onchange = () => saveCards();
+      cb.dataset.tool = t.name;
+      cardCell.appendChild(cb);
+    } else {
+      cardCell.appendChild(el('span', '—', 'muted'));
+    }
+    tr.append(nameCell, hintCell, cardCell, el('td', t.description || '', 'muted'));
     toolBody.appendChild(tr);
   }
   const jobBody = $('jobs').querySelector('tbody');
@@ -524,6 +556,20 @@ async function changeWorkspace(action, payload) {
     $('ws-msg').textContent = 'error: ' + e;
   }
 }
+async function saveCards() {
+  const names = [];
+  document.querySelectorAll('#tools input[type=checkbox]').forEach((cb) => {
+    if (cb.checked && cb.dataset.tool) names.push(cb.dataset.tool);
+  });
+  try {
+    const r = await fetch('/ui/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-UI': '1' },
+      body: JSON.stringify({ approval_cards: names }),
+    });
+    const j = await r.json();
+    $('ws-msg').textContent = j.ok ? ('cards: ' + (names.join(', ') || 'none')) : ('error: ' + (j.error || 'unknown'));
+  } catch (e) { $('ws-msg').textContent = 'error: ' + e; }
+}
 async function saveSetting(key, value) {
   try {
     const r = await fetch('/ui/api/settings', {
@@ -552,8 +598,8 @@ $('btn-ws-add').onclick = () => changeWorkspace('add', {
   name: $('ws-name').value.trim(),
   path: $('ws-path').value.trim(),
 });
-$('opt-approval').onchange = (e) => saveSetting('approval_cards', e.target.checked);
 $('opt-heredoc').onchange = (e) => saveSetting('heredoc_hint', e.target.checked);
+$('opt-redact').onchange = (e) => saveSetting('redact_output', e.target.checked);
 $('btn-enable').onclick = () => toggle('enable');
 $('btn-disable').onclick = () => toggle('disable');
 refresh();

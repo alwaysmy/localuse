@@ -26,10 +26,20 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
 - **One shell, chosen by the operator.** `-shell pwsh|bash`. The model never picks a
   shell; the tool description it reads is generated for the configured one. PowerShell
   5.1 and `cmd.exe` are deliberately unsupported.
-- **No approval prompt by default.** `-approval-cards=false` reports every tool as
-  non-destructive, which is what suppresses the client's Allow/Deny card. Flip it from
-  `/ui` if you want the cards back; the server-side guards (deny list, delete hook,
-  path sandbox) are identical either way.
+- **No approval prompt by default, per tool.** Confirmation is a client feature driven
+  by `destructiveHint`. Every tool reports it as false until you tick that tool's
+  "Allow card" box in `/ui` (persisted in `.runtime/settings.json`). The server-side
+  guards (deny list, delete hook, path sandbox) are identical either way, so turning a
+  card off does not weaken them.
+- **Irrecoverable git commands are refused**, not because they touch files but because
+  no rollback can undo them: `reset --hard`, `checkout -- .`, `checkout -f`,
+  `restore` (non-staged), `clean -fdx`, `push --force`, `branch -D`, `stash drop`,
+  `stash clear`, `update-ref -d`. `--force-with-lease`, `restore --staged` and
+  `branch -d` stay allowed.
+- **Tool output is redacted by default**: API keys, tokens, PEM private key blocks and
+  connection strings are replaced with `[REDACTED]` and a note is appended.
+  `apply_patch` already refuses to write `[REDACTED]` back to disk, so the loop is
+  closed. Turn it off from `/ui` when you need raw bytes.
 
 ## Tools (14, or 13 without Everything)
 

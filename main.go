@@ -46,8 +46,10 @@ type config struct {
 	tunnelKind     string
 	everythingURL  string
 	workspacesFile string
-	approvalCards  bool
+	cardTools      string
 	heredocHint    bool
+	redactOutput   bool
+	settingsFile   string
 	localPort      int
 	shell          string
 	profilesPath   string
@@ -94,8 +96,10 @@ func main() {
 	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
 	flag.StringVar(&cfg.everythingURL, "everything-url", "http://127.0.0.1:23333", "Everything HTTP server used by find_files; empty disables the tool")
 	flag.StringVar(&cfg.workspacesFile, "workspaces", "workspaces.json", "workspace list persisted here (missing file = use -root entries)")
-	flag.BoolVar(&cfg.approvalCards, "approval-cards", false, "report destructive hints so clients show an Allow/Deny card (default off)")
+	flag.StringVar(&cfg.cardTools, "card-tools", "", "comma-separated tools that should show a client Allow/Deny card, or * for all (default none)")
 	flag.BoolVar(&cfg.heredocHint, "heredoc-hint", true, "tell the model to write files instead of using heredocs")
+	flag.BoolVar(&cfg.redactOutput, "redact-output", true, "mask credential-shaped strings in tool results before they leave the machine")
+	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
 	flag.Parse()
 
 	if maxBodyMB < 1 {
@@ -134,6 +138,9 @@ func main() {
 	if abs, absErr := filepath.Abs(cfg.auditPath); absErr == nil {
 		cfg.auditPath = resolveExisting(abs)
 	}
+	if abs, absErr := filepath.Abs(cfg.settingsFile); absErr == nil {
+		cfg.settingsFile = resolveExisting(abs)
+	}
 
 	audit, err := newAuditLog(cfg.auditPath)
 	if err != nil {
@@ -155,6 +162,17 @@ func main() {
 	profiles, err := loadProfiles(cfg.profilesPath)
 	if err != nil {
 		log.Fatalf("profiles: %v", err)
+	}
+
+	var seedCards []string
+	for _, name := range strings.Split(cfg.cardTools, ",") {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			seedCards = append(seedCards, trimmed)
+		}
+	}
+	settings, err := loadSettings(cfg.settingsFile, seedCards, cfg.heredocHint, cfg.redactOutput)
+	if err != nil {
+		log.Fatalf("settings: %v", err)
 	}
 
 	workspaces, err := loadWorkspaces(cfg.workspacesFile, cfg.roots)
@@ -180,7 +198,7 @@ func main() {
 		shell:      cfg.shell,
 		everything: newEverythingClient(cfg.everythingURL),
 		workspaces: workspaces,
-		settings:   newRuntimeSettings(cfg.approvalCards, cfg.heredocHint),
+		settings:   settings,
 		profiles:   profiles,
 		started:    time.Now(),
 	}
@@ -257,8 +275,9 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"uptime":         time.Since(s.started).Round(time.Second).String(),
 		"roots":          s.currentRoots(),
 		"workspaces":     s.workspaceNames(),
-		"approval_cards": s.settings != nil && s.settings.cardsEnabled(),
+		"approval_cards": s.settings.cardTools(),
 		"heredoc_hint":   s.settings != nil && s.settings.heredocEnabled(),
+		"redact_output":  s.settings == nil || s.settings.redactEnabled(),
 		"tools":          len(s.tools),
 		"shell":          s.shell,
 	}
@@ -564,7 +583,15 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 	}
 
 	s.auditToolCall(p.Name, p.Arguments, duration, true, "")
-	items := []contentItem{{Type: "text", Text: out.Text}}
+	text := out.Text
+	if s.settings != nil && s.settings.redactEnabled() {
+		masked, changed := redactText(text, s.key)
+		text = masked
+		if changed {
+			text += "\n\n[note: credential-shaped strings were redacted from this result]"
+		}
+	}
+	items := []contentItem{{Type: "text", Text: text}}
 	for _, img := range out.Images {
 		items = append(items, contentItem{Type: "image", Data: img.Data, MimeType: img.MimeType})
 	}
