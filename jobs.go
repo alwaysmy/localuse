@@ -661,11 +661,26 @@ func handleJobCancel(ctx context.Context, s *server, args json.RawMessage) (tool
 	if !ok {
 		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
 	}
+	previous, err := s.cancelJob(j)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	if previous != "" {
+		return toolOutput{Text: "job already finished: " + previous}, nil
+	}
+	meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
+	return toolOutput{Text: "cancel requested" + string(rune(10)) + string(meta)}, nil
+}
+
+// cancelJob stops one job. It returns the previous status when the job was not
+// running (nothing to do) and an empty status when the cancellation was sent.
+// Shared by the MCP tool and the local console.
+func (s *server) cancelJob(j *job) (string, error) {
 	j.mu.Lock()
 	status := j.Status
 	j.mu.Unlock()
 	if status != "running" {
-		return toolOutput{Text: "job already finished: " + status}, nil
+		return status, nil
 	}
 	j.cancel()
 	killProcessTree(j)
@@ -673,8 +688,40 @@ func handleJobCancel(ctx context.Context, s *server, args json.RawMessage) (tool
 	case <-j.done:
 	case <-time.After(5 * time.Second):
 	}
-	meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
-	return toolOutput{Text: "cancel requested\n" + string(meta)}, nil
+	return "", nil
+}
+
+// cancelAllRunning stops every running job and reports how many were targeted.
+// Used by the console's emergency stop. Tunnel teardown is deliberately a
+// separate action: cutting the public endpoint would also lock the operator out.
+func (s *server) cancelAllRunning() int {
+	if s.jobs == nil {
+		return 0
+	}
+	var targeted []*job
+	for _, j := range s.jobs.list() {
+		j.mu.Lock()
+		running := j.Status == "running"
+		j.mu.Unlock()
+		if !running {
+			continue
+		}
+		j.cancel()
+		killProcessTree(j)
+		targeted = append(targeted, j)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for _, j := range targeted {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		select {
+		case <-j.done:
+		case <-time.After(remaining):
+		}
+	}
+	return len(targeted)
 }
 
 var _ = errors.Is

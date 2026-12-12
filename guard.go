@@ -79,38 +79,103 @@ func (g *commandGuard) check(command string) *toolError {
 // checkContextualGit handles the git rules that a plain regex cannot express:
 // they depend on a flag being absent rather than present. Go's regexp has no
 // lookahead, so these are matched by token instead.
+//
+// Short flags are case-sensitive in git and carry different meanings, so they
+// are always compared against the original command, never a lowercased copy:
+// `restore -S` stages, `restore -s <tree>` overwrites the worktree from another
+// commit; `branch -D` force-deletes, `branch -d` refuses unmerged branches.
 func checkContextualGit(command string) *toolError {
-	lower := strings.ToLower(command)
-	if !strings.Contains(lower, "git ") && !strings.HasPrefix(lower, "git") {
+	orig := strings.Fields(command)
+	if len(orig) == 0 {
 		return nil
 	}
-	tokens := strings.Fields(lower)
-
-	// git restore <paths> discards working-tree edits. The --staged form only
-	// unstages, which is reversible, so it stays allowed.
-	if hasSeq(tokens, "git", "restore") && !hasToken(tokens, "--staged") && !hasToken(tokens, "-s") {
-		return errf("command_denied",
-			"git restore discards working-tree changes irreversibly; use `git restore --staged` or ask the user to run it")
+	lower := make([]string, len(orig))
+	hasGit := false
+	for i, tok := range orig {
+		lower[i] = strings.ToLower(tok)
+		base := strings.TrimSuffix(lower[i], ".exe")
+		if base == "git" {
+			hasGit = true
+		}
+	}
+	if !hasGit {
+		return nil
 	}
 
-	// git branch -D force-deletes unmerged commits. -d refuses unmerged branches
-	// and is safe, so only the capital form is blocked. Compare case-sensitively.
-	orig := strings.Fields(command)
-	if hasSeq(orig, "git", "branch") && hasToken(orig, "-D") {
-		return errf("command_denied",
-			"git branch -D deletes unmerged commits irreversibly; use `git branch -d` or ask the user to run it")
+	// subIndex locates a git subcommand: for every git occurrence, skip its global
+	// options (-C <dir>, -c <kv>, --git-dir=<p>, ...) and check whether the first
+	// positional token is the one we want. This keeps `git status && npm run
+	// restore` from being mistaken for `git restore`.
+	subIndex := func(name string) (int, bool) {
+		for i, tok := range lower {
+			if strings.TrimSuffix(tok, ".exe") != "git" {
+				continue
+			}
+			j := i + 1
+			for j < len(lower) && strings.HasPrefix(lower[j], "-") {
+				switch lower[j] {
+				case "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env":
+					j += 2 // this option consumes the next token
+					continue
+				}
+				j++
+			}
+			if j < len(lower) && lower[j] == name {
+				return j, true
+			}
+		}
+		return 0, false
+	}
+
+	if idx, ok := subIndex("restore"); ok {
+		argsOrig := orig[idx+1:]
+		argsLower := lower[idx+1:]
+
+		// Anything that touches the working tree is refused: no flag at all,
+		// -s/--source (content from another commit), -W/--worktree, -m/--merge.
+		destructive := len(argsOrig) == 0
+		for i, tok := range argsOrig {
+			switch {
+			case tok == "-S", tok == "-W", tok == "-s", tok == "-m":
+				if tok != "-S" {
+					destructive = true
+				}
+			}
+			if strings.HasPrefix(argsLower[i], "--source") ||
+				strings.HasPrefix(argsLower[i], "--worktree") ||
+				strings.HasPrefix(argsLower[i], "--merge") ||
+				argsLower[i] == "--" {
+				destructive = true
+			}
+		}
+		// -S/--staged on its own is the only reversible form.
+		staged := hasToken(argsOrig, "-S") || hasToken(argsLower, "--staged")
+		if destructive || !staged {
+			return errf("command_denied",
+				"git restore overwrites working-tree files irreversibly; only `git restore --staged <path>` is allowed, otherwise ask the user to run it")
+		}
+	}
+
+	// git branch -D force-deletes unmerged commits. -d refuses unmerged branches.
+	if idx, ok := subIndex("branch"); ok {
+		if hasToken(orig[idx+1:], "-D") {
+			return errf("command_denied",
+				"git branch -D deletes unmerged commits irreversibly; use `git branch -d` or ask the user to run it")
+		}
 	}
 
 	// git push --force overwrites remote history. --force-with-lease aborts when
 	// the remote moved, so it is the safe form and stays allowed.
-	if hasSeq(tokens, "git", "push") {
-		force := hasToken(tokens, "--force") || hasToken(tokens, "-f") || hasToken(tokens, "--force-if-includes")
+	if idx, ok := subIndex("push"); ok {
+		argsOrig := orig[idx+1:]
+		argsLower := lower[idx+1:]
 		lease := false
-		for _, tok := range tokens {
+		for _, tok := range argsLower {
 			if strings.HasPrefix(tok, "--force-with-lease") {
 				lease = true
 			}
 		}
+		force := hasToken(argsLower, "--force") || hasToken(argsOrig, "-f")
 		if force && !lease {
 			return errf("command_denied",
 				"git push --force overwrites remote history; use --force-with-lease or ask the user to run it")

@@ -302,11 +302,13 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 			Description: "Return job status, exit code and output. Pass an offset to read only new bytes since the previous poll (cheap, no confirmation). Omit job_id to list all jobs. Use wait_ms for a short long-poll instead of busy-looping.",
 			ReadOnly:    true,
 			Schema: obj(map[string]any{
-				"job_id":     str("Job id; omit to list all jobs"),
-				"offset":     map[string]any{"type": "integer", "description": "stdout byte offset from the previous poll; omit for a tail view"},
-				"err_offset": map[string]any{"type": "integer", "description": "stderr byte offset from the previous poll; independent of offset"},
-				"max_bytes":  integer("Output budget in bytes (max 65536)", 16384),
-				"wait_ms":    integer("Long-poll until completion or new output on either stream (max 30000)", 0),
+				"job_id":           str("Job id; omit to list all jobs"),
+				"offset":           map[string]any{"type": "integer", "description": "stdout byte offset from the previous poll; omit for a tail view"},
+				"err_offset":       map[string]any{"type": "integer", "description": "stderr byte offset from the previous poll; independent of offset"},
+				"grep":             str("Only return lines matching this regular expression, e.g. 'error|warning|FAIL'. Offsets still advance over the whole stream."),
+				"grep_ignore_case": boolean("Case-insensitive grep (default true)", true),
+				"max_bytes":        integer("Output budget per stream in bytes (default 32 KiB, max 256 KiB)", 32768),
+				"wait_ms":          integer("Long-poll until completion or new output on either stream (max 30000)", 0),
 			}),
 			Handler: handleJobQuery,
 		},
@@ -528,12 +530,14 @@ func handleReadFiles(ctx context.Context, s *server, args json.RawMessage) (tool
 		if err != nil {
 			return toolOutput{}, errf("read_failed", "%s: %v", s.relative(p), err)
 		}
-		if bytes.IndexByte(raw, 0) >= 0 {
-			return toolOutput{}, errf("binary_file", "%s looks like a binary file", s.relative(p))
+		text, decodeNote, decodeErr := decodeTextFile(raw)
+		if decodeErr != nil {
+			return toolOutput{}, errf("binary_file",
+				"%s looks like a binary file (%s); use shell_exec (for example Format-Hex or strings) to inspect it",
+				s.relative(p), binaryHeadNote(raw))
 		}
 		sum := sha256.Sum256(raw)
 		digest := hex.EncodeToString(sum[:8])
-		text := string(raw)
 		lines := strings.Split(text, "\n")
 		total := len(lines)
 
@@ -550,6 +554,9 @@ func handleReadFiles(ctx context.Context, s *server, args json.RawMessage) (tool
 		selected := strings.Join(lines[start-1:end], "\n")
 
 		header := fmt.Sprintf("--- %s  L%d-%d/%d  sha256:%s ---\n", s.relative(p), start, end, total, digest)
+		if decodeNote != "" {
+			header = fmt.Sprintf("--- %s  L%d-%d/%d  sha256:%s  [%s] ---\n", s.relative(p), start, end, total, digest, decodeNote)
+		}
 		b.WriteString(header)
 		if len(header) < budget {
 			budget -= len(header)

@@ -418,6 +418,48 @@ try {
         Assert ($t -match "REDACTED") "no redaction placeholder"
         Assert ($t -match "redacted from this result") "no note explaining the redaction"
     }
+    Check "jobs can be cancelled from the console" {
+        $start = Call "job_start" @{ command = 'Start-Sleep -Seconds 90' } 80
+        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        Assert ($jobId) "no job id"
+        $body = '{"id":"' + $jobId + '"}'
+        $r = Invoke-RestMethod -Uri "$base/ui/api/jobs/cancel" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 20 -NoProxy
+        Assert ($r.ok -eq $true) "cancel failed: $($r.error)"
+        $state = Call "job_query" @{ job_id = $jobId } 81
+        Assert ($state -match "canceled") "job did not report canceled: $state"
+    }
+    Check "stop-all terminates every running job" {
+        $ids = @()
+        foreach ($i in 1..2) {
+            $s = Call "job_start" @{ command = 'Start-Sleep -Seconds 90' } (82 + $i)
+            $ids += [regex]::Match($s, "job-\d{8}-\d{6}-\d+").Value
+        }
+        $r = Invoke-RestMethod -Uri "$base/ui/api/jobs/cancel-all" -Method Post `
+            -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 20 -NoProxy
+        Assert ($r.ok -eq $true) "stop-all failed"
+        Assert ($r.stopped -ge 2) "expected at least 2 stopped, got $($r.stopped)"
+    }
+    Check "job_query grep keeps only matching lines" {
+        $start = Call "job_start" @{ command = 'Write-Output "build ok"; Write-Output "error: boom"; Write-Output "warning: meh"' } 85
+        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 300
+            $state = Call "job_query" @{ job_id = $jobId; offset = 0; grep = "error" } 86
+            if ($state -match '"done": true') { break }
+        }
+        Assert ($state -match "error: boom") "matching line missing: $state"
+        Assert ($state -notmatch "warning: meh") "non-matching line leaked: $state"
+    }
+    Check "UTF-16 text files are decoded instead of rejected" {
+        $utf16 = Join-Path $ws "utf16.txt"
+        [System.IO.File]::WriteAllBytes($utf16, [byte[]]@(
+            0xFF,0xFE, 0x4B,0x6D, 0xD5,0x8B))
+        $t = Call "read_files" @{ files = @(@{ path = "utf16.txt" }) } 87
+        Assert ($t -match "UTF-16LE") "no decode note: $t"
+        Assert ($t -match "测试") "text was not decoded: $t"
+    }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue
         Assert ($log -match '"tool":"shell_exec"') "shell_exec not audited"

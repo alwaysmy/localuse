@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"net/http"
 	"os"
@@ -26,6 +27,8 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/tunnel/enable", u.handleTunnel(true))
 	mux.HandleFunc("/ui/api/tunnel/disable", u.handleTunnel(false))
 	mux.HandleFunc("/ui/api/jobs", u.handleJobs)
+	mux.HandleFunc("/ui/api/jobs/cancel", u.handleJobCancel)
+	mux.HandleFunc("/ui/api/jobs/cancel-all", u.handleJobCancelAll)
 	mux.HandleFunc("/ui/api/workspaces/add", u.handleWorkspaceAdd)
 	mux.HandleFunc("/ui/api/workspaces/remove", u.handleWorkspaceRemove)
 	mux.HandleFunc("/ui/api/settings", u.handleSettings)
@@ -327,6 +330,55 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
 }
 
+func (u *localUI) handleJobCancel(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	j, ok := u.server.jobs.get(req.ID)
+	if !ok {
+		writeJSON(w, map[string]any{"ok": false, "error": "unknown job " + req.ID})
+		return
+	}
+	previous, err := u.server.cancelJob(j)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	msg := "cancelled"
+	if previous != "" {
+		msg = "already " + previous
+	}
+	writeJSON(w, map[string]any{"ok": true, "message": msg, "jobs": u.jobSummaries()})
+}
+
+func (u *localUI) handleJobCancelAll(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	stopped := u.server.cancelAllRunning()
+	writeJSON(w, map[string]any{
+		"ok":      true,
+		"stopped": stopped,
+		"message": fmt.Sprintf("stopped %d running job(s)", stopped),
+		"jobs":    u.jobSummaries(),
+	})
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
@@ -415,7 +467,11 @@ var uiTemplate = template.Must(template.New("ui").Parse(`<!doctype html>
 
 <section>
   <h2>Jobs</h2>
-  <table id="jobs"><thead><tr><th>Id</th><th>Status</th><th>Exit</th><th>Started</th><th>Command</th></tr></thead><tbody></tbody></table>
+  <div class="row" style="margin-bottom:8px">
+    <button id="btn-cancel-all">Stop all running jobs</button>
+    <span id="jobs-msg"></span>
+  </div>
+  <table id="jobs"><thead><tr><th>Id</th><th>Status</th><th>Exit</th><th>Started</th><th>Command</th><th></th></tr></thead><tbody></tbody></table>
 </section>
 
 <script>
@@ -505,17 +561,7 @@ async function refresh() {
     tr.append(nameCell, hintCell, cardCell, el('td', t.description || '', 'muted'));
     toolBody.appendChild(tr);
   }
-  const jobBody = $('jobs').querySelector('tbody');
-  jobBody.replaceChildren();
-  for (const j of (s.jobs || [])) {
-    const tr = el('tr');
-    const idCell = el('td');
-    idCell.appendChild(el('code', j.id));
-    const cmdCell = el('td');
-    cmdCell.appendChild(el('code', j.command || ''));
-    tr.append(idCell, el('td', j.status), el('td', j.exit_code ?? '—'), el('td', j.started_at), cmdCell);
-    jobBody.appendChild(tr);
-  }
+  renderJobs(s.jobs || []);
 }
 async function toggle(action) {
   $('msg').textContent = action === 'enable' ? 'enabling…' : 'disabling…';
@@ -540,6 +586,48 @@ function renderState(s) {
     ['Public URL', t.public_url || '—'],
     ['Detail', (t.detail || '').slice(0, 300)],
   ]);
+}
+function renderJobs(jobs) {
+  const jobBody = $('jobs').querySelector('tbody');
+  jobBody.replaceChildren();
+  for (const j of jobs) {
+    const tr = el('tr');
+    const idCell = el('td');
+    idCell.appendChild(el('code', j.id));
+    const cmdCell = el('td');
+    cmdCell.appendChild(el('code', j.command || ''));
+    const action = el('td');
+    if (j.status === 'running') {
+      const btn = el('button', 'Cancel');
+      btn.onclick = () => cancelJob(j.id);
+      action.appendChild(btn);
+    } else {
+      action.appendChild(el('span', '—', 'muted'));
+    }
+    tr.append(idCell, el('td', j.status), el('td', j.exit_code ?? '—'), el('td', j.started_at), cmdCell, action);
+    jobBody.appendChild(tr);
+  }
+}
+async function cancelJob(id) {
+  $('jobs-msg').textContent = 'cancelling ' + id + '…';
+  try {
+    const r = await fetch('/ui/api/jobs/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-UI': '1' },
+      body: JSON.stringify({ id }),
+    });
+    const j = await r.json();
+    $('jobs-msg').textContent = j.ok ? j.message : ('error: ' + (j.error || 'unknown'));
+    if (j.jobs) renderJobs(j.jobs);
+  } catch (e) { $('jobs-msg').textContent = 'error: ' + e; }
+}
+async function cancelAllJobs() {
+  $('jobs-msg').textContent = 'stopping…';
+  try {
+    const r = await fetch('/ui/api/jobs/cancel-all', { method: 'POST', headers: { 'X-Local-UI': '1' } });
+    const j = await r.json();
+    $('jobs-msg').textContent = j.ok ? j.message : ('error: ' + (j.error || 'unknown'));
+    if (j.jobs) renderJobs(j.jobs);
+  } catch (e) { $('jobs-msg').textContent = 'error: ' + e; }
 }
 async function changeWorkspace(action, payload) {
   $('ws-msg').textContent = 'working…';
@@ -594,6 +682,7 @@ function renderWorkspaces(s) {
     wsBody.appendChild(tr);
   }
 }
+$('btn-cancel-all').onclick = cancelAllJobs;
 $('btn-ws-add').onclick = () => changeWorkspace('add', {
   name: $('ws-name').value.trim(),
   path: $('ws-path').value.trim(),

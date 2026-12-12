@@ -5,8 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+)
+
+// Job output budgets. Long logs are truncated by default so a single poll cannot
+// flood the model's context; callers can raise max_bytes explicitly.
+const (
+	defaultJobQueryBytes = 32 * 1024
+	maxJobQueryBytes     = 256 * 1024
 )
 
 // handleJobQuery returns job status and incremental output.
@@ -21,12 +30,20 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 		Offset    *int64 `json:"offset"`
 		ErrOffset *int64 `json:"err_offset"`
 		WaitMS    int    `json:"wait_ms"`
+		// Grep filters the returned lines with a Go regular expression. Long
+		// build logs are mostly noise: error|warning|FAIL keeps the payload small
+		// and the signal high, without asking the model to fetch everything.
+		Grep       string `json:"grep"`
+		IgnoreCase *bool  `json:"grep_ignore_case"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
 	}
-	if a.MaxBytes <= 0 || a.MaxBytes > 65536 {
-		a.MaxBytes = 16384
+	if a.MaxBytes <= 0 {
+		a.MaxBytes = defaultJobQueryBytes
+	}
+	if a.MaxBytes > maxJobQueryBytes {
+		a.MaxBytes = maxJobQueryBytes
 	}
 	if a.WaitMS < 0 || a.WaitMS > 30000 {
 		a.WaitMS = 0
@@ -53,7 +70,9 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 	}
 
 	if a.Offset == nil && a.ErrOffset == nil {
-		return jobResult(j, a.MaxBytes), nil
+		out := jobResult(j, a.MaxBytes)
+		out.Text = filterLines(out.Text, a.Grep, a.IgnoreCase)
+		return out, nil
 	}
 
 	var outOff, errOff int64
@@ -73,6 +92,9 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 	durationMS := j.EndedAt.Sub(j.StartedAt).Milliseconds()
 	j.mu.Unlock()
 
+	stdout = filterLines(stdout, a.Grep, a.IgnoreCase)
+	stderr = filterLines(stderr, a.Grep, a.IgnoreCase)
+
 	payload := map[string]any{
 		"job_id": j.ID,
 		"status": status,
@@ -89,6 +111,10 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 			"total_bytes": totalErr,
 			"has_more":    moreErr,
 		},
+	}
+	if a.Grep != "" {
+		payload["grep"] = a.Grep
+		payload["grep_note"] = "only matching lines are returned; offsets still advance over the whole stream"
 	}
 	if ended {
 		payload["exit_code"] = exitCode
@@ -146,6 +172,35 @@ func waitForJobOutput(ctx context.Context, j *job, budget time.Duration, outOff,
 			}
 		}
 	}
+}
+
+// filterLines keeps only the lines matching expr. An empty pattern is a no-op,
+// and an invalid pattern returns the input untouched with a note instead of
+// failing the whole query.
+func filterLines(text, expr string, ignoreCase *bool) string {
+	expr = strings.TrimSpace(expr)
+	if expr == "" || text == "" {
+		return text
+	}
+	pattern := expr
+	if ignoreCase == nil || *ignoreCase {
+		pattern = "(?i)" + expr
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return text + "\n[warning: invalid grep pattern, unfiltered output returned]"
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if re.MatchString(line) {
+			out = append(out, line)
+		}
+	}
+	if len(out) == 0 {
+		return "[grep matched 0 lines of " + strconv.Itoa(len(lines)) + "]"
+	}
+	return strings.Join(out, "\n")
 }
 
 func fileSize(path string) int64 {

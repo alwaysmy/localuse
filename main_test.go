@@ -943,9 +943,28 @@ func TestGitDenyPatterns(t *testing.T) {
 			t.Errorf("%q should be denied", c)
 		}
 	}
+	// -s (--source) overwrites the worktree from another commit and must be
+	// blocked; only -S/--staged is reversible.
+	deniedSource := []string{
+		`git restore -s HEAD~1 src/main.go`,
+		`git restore --source HEAD~1 src/main.go`,
+		`git restore -W src/main.go`,
+		`git restore --worktree src/main.go`,
+		`git restore --staged --worktree src/main.go`,
+		`git restore src/main.go`,
+	}
+	for _, c := range deniedSource {
+		if te := g.check(c); te == nil {
+			t.Errorf("%q should be denied", c)
+		}
+	}
+
 	allowed := []string{
 		`git push --force-with-lease origin main`,
 		`git restore --staged src/main.go`,
+		`git restore -S src/main.go`,
+		`git -C sub restore -S src/main.go`,
+		`git status && npm run restore`,
 		`git status`,
 		`git diff`,
 		`git log --oneline -5`,
@@ -1024,5 +1043,104 @@ func TestSettingsRedactTogglePersists(t *testing.T) {
 	}
 	if reloaded.redactEnabled() {
 		t.Fatal("redaction toggle did not persist")
+	}
+}
+
+func TestDecodeTextFileUTF16LE(t *testing.T) {
+	// "测试abc" as UTF-16LE with BOM, which is what PowerShell 5.1 emits.
+	units := []uint16{'测', '试', 'a', 'b', 'c'}
+	raw := []byte{0xFF, 0xFE}
+	for _, u := range units {
+		raw = append(raw, byte(u&0xFF), byte(u>>8))
+	}
+	text, note, err := decodeTextFile(raw)
+	if err != nil {
+		t.Fatalf("utf16le: %v", err)
+	}
+	if text != "测试abc" {
+		t.Fatalf("decoded = %q", text)
+	}
+	if !strings.Contains(note, "UTF-16LE") {
+		t.Fatalf("note = %q", note)
+	}
+}
+
+func TestDecodeTextFileUTF16BE(t *testing.T) {
+	units := []uint16{'h', 'i'}
+	raw := []byte{0xFE, 0xFF}
+	for _, u := range units {
+		raw = append(raw, byte(u>>8), byte(u&0xFF))
+	}
+	text, _, err := decodeTextFile(raw)
+	if err != nil {
+		t.Fatalf("utf16be: %v", err)
+	}
+	if text != "hi" {
+		t.Fatalf("decoded = %q", text)
+	}
+}
+
+func TestDecodeTextFileToleratesFewNULs(t *testing.T) {
+	// A crash log with a stray NUL among readable text must still be readable.
+	raw := []byte("line one\nline\x00two\nline three\n")
+	text, note, err := decodeTextFile(raw)
+	if err != nil {
+		t.Fatalf("sparse NULs should not be fatal: %v", err)
+	}
+	if strings.Contains(text, string(rune(0))) {
+		t.Fatal("NUL not replaced")
+	}
+	if !strings.Contains(text, "^@") {
+		t.Fatalf("expected the ^@ marker, got %q", text)
+	}
+	if !strings.Contains(note, "NUL") {
+		t.Fatalf("note = %q", note)
+	}
+}
+
+func TestDecodeTextFileRejectsRealBinary(t *testing.T) {
+	// Nothing but control bytes: a genuine binary.
+	raw := make([]byte, 256)
+	for i := range raw {
+		raw[i] = byte(i % 32)
+	}
+	if _, _, err := decodeTextFile(raw); err == nil {
+		t.Fatal("a control-byte-only file should be rejected as binary")
+	}
+}
+
+func TestDecodeTextFilePlainUTF8Unchanged(t *testing.T) {
+	raw := []byte("普通文本\nfunc main() {}\n")
+	text, note, err := decodeTextFile(raw)
+	if err != nil || note != "" {
+		t.Fatalf("plain utf8 should pass through: note=%q err=%v", note, err)
+	}
+	if text != string(raw) {
+		t.Fatalf("content changed: %q", text)
+	}
+}
+
+func TestFilterLines(t *testing.T) {
+	text := "ok: built\nerror: boom\nwarning: meh\nFAIL test_x"
+	got := filterLines(text, "error|FAIL", nil)
+	if !strings.Contains(got, "error: boom") || !strings.Contains(got, "FAIL test_x") {
+		t.Fatalf("filter result = %q", got)
+	}
+	if strings.Contains(got, "warning: meh") {
+		t.Fatalf("non-matching line survived: %q", got)
+	}
+	if filterLines(text, "", nil) != text {
+		t.Fatal("empty pattern must be a no-op")
+	}
+	if got := filterLines(text, "nomatchhere", nil); !strings.Contains(got, "matched 0 lines") {
+		t.Fatalf("expected a zero-match note, got %q", got)
+	}
+	// Case-insensitive by default.
+	if got := filterLines(text, "ERROR", nil); !strings.Contains(got, "error: boom") {
+		t.Fatalf("default should be case-insensitive: %q", got)
+	}
+	strict := false
+	if got := filterLines(text, "ERROR", &strict); !strings.Contains(got, "matched 0 lines") {
+		t.Fatalf("case-sensitive should find nothing: %q", got)
 	}
 }

@@ -36,6 +36,13 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
   `restore` (non-staged), `clean -fdx`, `push --force`, `branch -D`, `stash drop`,
   `stash clear`, `update-ref -d`. `--force-with-lease`, `restore --staged` and
   `branch -d` stay allowed.
+- **`job_query` supports a `grep` regex** and defaults to 32 KiB per stream (max
+  256 KiB). Long build logs stay cheap: `grep="error|warning|FAIL"` returns the few
+  lines that matter while offsets still advance over the whole stream.
+- **Text decoding is not UTF-8-only.** UTF-16LE/BE files (PowerShell 5.1 redirection,
+  `.reg` exports) are converted, and stray NUL bytes in a log are replaced with `^@`
+  instead of rejecting the file. Genuine binaries are refused with their first 16
+  bytes so the model knows to use a shell tool instead.
 - **Tool output is redacted by default**: API keys, tokens, PEM private key blocks and
   connection strings are replaced with `[REDACTED]` and a note is appended.
   `apply_patch` already refuses to write `[REDACTED]` back to disk, so the loop is
@@ -56,7 +63,7 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
 | `rollback` | destructive | restore the latest (or named) snapshot |
 | `shell_exec` | destructive, open-world | run a command, wait briefly, hand back a `job_id` if still running |
 | `job_start` | destructive, open-world | background command or a model profile |
-| `job_query` | read-only | status / exit code / output by byte offset / long-poll |
+| `job_query` | read-only | status / exit code / output by byte offset / long-poll / `grep` filter |
 | `job_input` | destructive | write to a running job's stdin |
 | `job_cancel` | destructive | terminate the whole process tree |
 
