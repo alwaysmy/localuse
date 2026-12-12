@@ -1,0 +1,201 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type patchOp struct {
+	Path           string `json:"path"`
+	OldText        string `json:"old_text"`
+	NewText        string `json:"new_text"`
+	Create         bool   `json:"create"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+	Expect         *int   `json:"expect"`
+	Append         bool   `json:"append"`
+}
+
+func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
+	var a struct {
+		Edits []patchOp `json:"edits"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
+	}
+	if len(a.Edits) == 0 {
+		return toolOutput{}, errf("invalid_args", "edits must not be empty")
+	}
+	if len(a.Edits) > 16 {
+		return toolOutput{}, errf("invalid_args", "at most 16 edits per call")
+	}
+
+	// Serialising patches keeps the "read bytes -> verify -> write" sequence
+	// atomic against other patches. Tool calls may arrive concurrently (Gemini
+	// Task mode can fan out), so this is not optional.
+	s.patchMu.Lock()
+	defer s.patchMu.Unlock()
+
+	protected := protectedPaths(s)
+
+	// Phase 1: resolve every path and validate every edit without touching disk.
+	type resolved struct {
+		op      patchOp
+		abs     string
+		before  []byte
+		after   []byte
+		existed bool
+	}
+	var plan []resolved
+	seen := map[string]bool{}
+
+	for _, op := range a.Edits {
+		abs, err := s.resolvePath(op.Path)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		if isProtected(abs, protected) {
+			return toolOutput{}, errf("protected_path", "%s is a control file and cannot be modified", s.relative(abs))
+		}
+		if seen[abs] {
+			return toolOutput{}, errf("duplicate_path", "%s appears more than once in this patch", s.relative(abs))
+		}
+		seen[abs] = true
+
+		var before []byte
+		existed := fileExists(abs)
+		if existed {
+			before, err = os.ReadFile(abs)
+			if err != nil {
+				return toolOutput{}, errf("read_failed", "%s: %v", s.relative(abs), err)
+			}
+			if len(before) > 8<<20 {
+				return toolOutput{}, errf("file_too_large", "%s is larger than 8 MiB", s.relative(abs))
+			}
+			if op.ExpectedSHA256 != "" {
+				got := sha256Hex(before)
+				want := strings.ToLower(strings.TrimPrefix(op.ExpectedSHA256, "sha256:"))
+				if !strings.HasPrefix(got, want) {
+					return toolOutput{}, errf("sha_mismatch",
+						"%s changed since it was read (expected %s, found %s); re-read the file before patching",
+						s.relative(abs), want, got[:16])
+				}
+			}
+		}
+
+		var after []byte
+		switch {
+		case op.Create:
+			if existed {
+				return toolOutput{}, errf("already_exists", "%s already exists; drop create:true or use read_files + old_text", s.relative(abs))
+			}
+			if op.OldText != "" {
+				return toolOutput{}, errf("invalid_args", "%s: create:true requires an empty old_text", s.relative(abs))
+			}
+			after = []byte(op.NewText)
+		case op.Append:
+			// Chunked write path for large files: append to the existing bytes
+			// without matching old_text. The caller should re-read between chunks.
+			if !existed {
+				return toolOutput{}, errf("not_found", "%s does not exist; pass create:true for the first chunk", s.relative(abs))
+			}
+			after = append(append([]byte{}, before...), []byte(op.NewText)...)
+		default:
+			if !existed {
+				return toolOutput{}, errf("not_found", "%s does not exist; pass create:true to create it", s.relative(abs))
+			}
+			oldText := normalizeNewlines(op.OldText)
+			if oldText == "" {
+				return toolOutput{}, errf("invalid_args", "%s: old_text must not be empty (pass create:true for new files, append:true to extend)", s.relative(abs))
+			}
+			content := normalizeNewlines(string(before))
+			count := strings.Count(content, oldText)
+			want := 1
+			if op.Expect != nil {
+				want = *op.Expect
+			}
+			if count != want {
+				return toolOutput{}, errf("old_text_mismatch",
+					"%s: old_text matched %d times, expected %d; include more surrounding context to make it unique",
+					s.relative(abs), count, want)
+			}
+			after = []byte(strings.Replace(content, oldText, op.NewText, 1))
+		}
+
+		if strings.Contains(string(after), "[REDACTED") {
+			return toolOutput{}, errf("redaction_placeholder",
+				"%s: the new content contains a [REDACTED] placeholder; never write redacted text back to disk", s.relative(abs))
+		}
+		plan = append(plan, resolved{op: op, abs: abs, before: before, after: after, existed: existed})
+	}
+
+	// Phase 2: snapshot, then write atomically. If a write fails midway, restore.
+	paths := make([]string, 0, len(plan))
+	for _, p := range plan {
+		paths = append(paths, p.abs)
+	}
+	snap, err := s.createSnapshot("apply_patch", paths)
+	if err != nil {
+		return toolOutput{}, errf("snapshot_failed", "%v", err)
+	}
+
+	var written []string
+	for i, p := range plan {
+		if err := atomicWrite(p.abs, p.after); err != nil {
+			_, _, _ = s.restoreSnapshot(snap)
+			return toolOutput{}, errf("write_failed", "%s: %v (all edits rolled back)", s.relative(p.abs), err)
+		}
+		action := "edited"
+		if !p.existed {
+			action = "created"
+		}
+		written = append(written, fmt.Sprintf("%s %s (+%d/-%d bytes)", action, s.relative(p.abs), len(p.after), len(p.before)))
+		_ = i
+	}
+
+	return toolOutput{Text: fmt.Sprintf("snapshot: %s\n%s", snap.ID, strings.Join(written, "\n"))}, nil
+}
+
+func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
+	var a struct {
+		SnapshotID string `json:"snapshot_id"`
+	}
+	_ = json.Unmarshal(args, &a)
+
+	s.patchMu.Lock()
+	defer s.patchMu.Unlock()
+
+	var snap *snapshotManifest
+	var err error
+	if strings.TrimSpace(a.SnapshotID) == "" || a.SnapshotID == "last" {
+		snap, err = s.latestSnapshot()
+	} else {
+		snap, err = s.loadSnapshot(a.SnapshotID)
+	}
+	if err != nil {
+		return toolOutput{}, errf("snapshot_not_found", "%v", err)
+	}
+
+	restored, removed, err := s.restoreSnapshot(snap)
+	if err != nil {
+		return toolOutput{}, errf("rollback_failed", "%v", err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "rolled back snapshot %s (created %s)\n", snap.ID, snap.CreatedAt)
+	for _, p := range restored {
+		fmt.Fprintf(&b, "  restored %s\n", p)
+	}
+	for _, p := range removed {
+		fmt.Fprintf(&b, "  removed  %s\n", p)
+	}
+	return toolOutput{Text: b.String()}, nil
+}
+
+func normalizeNewlines(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
+var _ = filepath.Separator

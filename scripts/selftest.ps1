@@ -1,0 +1,259 @@
+#Requires -Version 7
+<#
+Closed-loop self test. Starts its own server instance on an unused port with a
+throwaway workspace, then drives the full MCP surface without any AI client.
+
+    pwsh -File scripts/selftest.ps1
+    pwsh -File scripts/selftest.ps1 -KeepArtifacts      # leave the temp dir behind
+
+Exits non-zero if any check fails.
+#>
+[CmdletBinding()]
+param(
+    [int]$Port = 0,
+    [switch]$KeepArtifacts
+)
+
+$ErrorActionPreference = "Stop"
+$projectDir = Split-Path -Parent $PSScriptRoot
+$exe = Join-Path $projectDir "workbench-mcp.exe"
+if (-not (Test-Path $exe)) {
+    $exe = Join-Path $projectDir "web2local-mcp.exe"
+}
+if (-not (Test-Path $exe)) {
+    Write-Host "building..."
+    Push-Location $projectDir
+    try { go build -o $exe . } finally { Pop-Location }
+}
+
+if ($Port -eq 0) {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $Port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    $listener.Stop()
+}
+
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("wb-selftest-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$ws = Join-Path $work "workspace"
+New-Item -ItemType Directory -Force -Path $ws | Out-Null
+Set-Content -Path (Join-Path $ws "hello.txt") -Value "alpha`nbeta`n" -NoNewline
+$runtime = Join-Path $work "runtime"
+New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+
+$results = [System.Collections.Generic.List[object]]::new()
+function Check([string]$name, [scriptblock]$body) {
+    try {
+        & $body | Out-Null
+        $results.Add([pscustomobject]@{ Name = $name; Ok = $true; Detail = "" })
+        Write-Host ("  PASS  " + $name) -ForegroundColor Green
+    } catch {
+        $results.Add([pscustomobject]@{ Name = $name; Ok = $false; Detail = $_.Exception.Message })
+        Write-Host ("  FAIL  " + $name + "  -> " + $_.Exception.Message) -ForegroundColor Red
+    }
+}
+function Assert($cond, [string]$msg) { if (-not [bool]$cond) { throw $msg } }
+
+$proc = $null
+try {
+    $argList = @("--listen", "127.0.0.1:$Port", "--root", $ws,
+                 "--key-file", (Join-Path $runtime "secret.key"),
+                 "--audit", (Join-Path $runtime "audit.jsonl"))
+    $proc = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $projectDir `
+        -RedirectStandardOutput (Join-Path $runtime "server.out") `
+        -RedirectStandardError (Join-Path $runtime "server.err") `
+        -WindowStyle Hidden -PassThru
+    Start-Sleep -Milliseconds 1200
+    if ($proc.HasExited) {
+        throw ("server exited: " + (Get-Content (Join-Path $runtime "server.err") -Raw -ErrorAction SilentlyContinue))
+    }
+
+    $key = (Get-Content (Join-Path $runtime "secret.key") -Raw).Trim()
+    $base = "http://127.0.0.1:$Port"
+    $mcp = "$base/mcp/$key"
+
+    function Rpc([string]$method, $rpcParams, [int]$id = 1) {
+        $payload = [ordered]@{ jsonrpc = "2.0"; id = $id; method = $method }
+        if ($null -ne $rpcParams) { $payload["params"] = $rpcParams }
+        $body = $payload | ConvertTo-Json -Depth 20 -Compress
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri $mcp -Method Post -Body $bytes -ContentType "application/json; charset=utf-8" `
+            -Headers @{ "Mcp-Protocol-Version" = "2025-11-25" } -TimeoutSec 300 -NoProxy
+    }
+    function Call([string]$name, $toolArgs, [int]$id = 10) {
+        $r = Rpc "tools/call" @{ name = $name; arguments = $toolArgs } $id
+        return [string]($r.result.content[0].text)
+    }
+    function ToolNames { (Rpc "tools/list" $null 2).result.tools.name }
+
+    Write-Host ""
+    Write-Host "workspace: $ws"
+    Write-Host "endpoint:  $mcp"
+    Write-Host ""
+
+    $init = Rpc "initialize" @{ protocolVersion = "2025-11-25"; capabilities = @{}; clientInfo = @{ name = "selftest"; version = "1.0" } } 1
+    Check "initialize returns 2025-11-25" {
+        Assert ($init.result.protocolVersion -eq "2025-11-25") "got $($init.result.protocolVersion)"
+    }
+    Check "server reports a non-empty instructions block" {
+        Assert ($init.result.instructions.Length -gt 100) "instructions too short"
+    }
+    Check "the configured shell is advertised to the model" {
+        $listJson = (Rpc "tools/list" $null 21) | ConvertTo-Json -Depth 20
+        $haystack = $init.result.instructions + $listJson
+        Assert ($haystack -match "pwsh|bash|cmd") "shell never mentioned in instructions or tool schemas"
+    }
+
+    $tools = ToolNames
+    Check "tools/list is non-empty and <= 16" {
+        Assert ($tools.Count -ge 1) "empty"
+        Assert ($tools.Count -le 16) "too many tools: $($tools.Count)"
+    }
+    Check "annotations serialize all three hints" {
+        foreach ($t in (Rpc "tools/list" $null 3).result.tools) {
+            foreach ($k in "readOnlyHint", "destructiveHint", "openWorldHint") {
+                Assert ($t.annotations.PSObject.Properties.Name -contains $k) "$($t.name) missing $k"
+            }
+        }
+    }
+    Check "read tools are readOnlyHint=true" {
+        foreach ($t in (Rpc "tools/list" $null 4).result.tools) {
+            if ($t.name -in @("workspace_info", "read_files", "search_code", "git_diff", "job_query", "list_models")) {
+                Assert ($t.annotations.readOnlyHint -eq $true) "$($t.name) not read-only"
+            }
+        }
+    }
+
+    Check "workspace_info lists the file" {
+        $t = Call "workspace_info" @{ depth = 2 }
+        Assert ($t -match "hello\.txt") "hello.txt missing"
+    }
+    Check "read_files returns content and sha256" {
+        $t = Call "read_files" @{ files = @(@{ path = "hello.txt" }) }
+        Assert ($t -match "alpha") "no content"
+        Assert ($t -match "sha256:[0-9a-f]{16}") "no sha256"
+    }
+    Check "search_code finds a match" {
+        $t = Call "search_code" @{ pattern = "beta" }
+        Assert ($t -match "hello\.txt") "no match"
+    }
+    Check "apply_patch edits then rollback restores" {
+        $r = Call "apply_patch" @{ edits = @(@{ path = "hello.txt"; old_text = "beta"; new_text = "gamma" }) }
+        Assert ($r -match "edited") "patch failed: $r"
+        $after = Call "read_files" @{ files = @(@{ path = "hello.txt" }) }
+        Assert ($after -match "gamma") "edit not applied"
+        $null = Call "rollback" @{}
+        $back = Call "read_files" @{ files = @(@{ path = "hello.txt" }) }
+        Assert ($back -match "beta") "rollback did not restore"
+    }
+    Check "apply_patch rejects stale sha" {
+        $r = Rpc "tools/call" @{ name = "apply_patch"; arguments = @{ edits = @(@{ path = "hello.txt"; old_text = "beta"; new_text = "x"; expected_sha256 = "0000000000000000" }) } } 11
+        $text = $r.result.content[0].text
+        Assert ($text -match "sha_mismatch") "expected sha_mismatch, got $text"
+    }
+    Check "path escape outside root is rejected" {
+        $r = Rpc "tools/call" @{ name = "read_files"; arguments = @{ files = @(@{ path = "C:/Windows/win.ini" }) } } 12
+        Assert ($r.result.content[0].text -match "path_outside_root") "escape not rejected"
+    }
+    Check "control key file is not readable" {
+        $r = Rpc "tools/call" @{ name = "read_files"; arguments = @{ files = @(@{ path = "..\runtime\secret.key" }) } } 13
+        Assert ($r.result.content[0].text -match "protected_path|path_outside_root") "key file readable"
+    }
+    Check "dangerous command is denied" {
+        $r = Rpc "tools/call" @{ name = "shell_exec"; arguments = @{ command = "format D: /y" } } 14
+        Assert ($r.result.content[0].text -match "command_denied") "not denied"
+    }
+
+    Check "shell_exec runs and captures stdout" {
+        $t = Call "shell_exec" @{ command = 'Write-Output "selftest-ok"'; timeout_ms = 15000 } 15
+        Assert ($t -match "selftest-ok") "no output: $t"
+    }
+    Check "shell_exec returns a job id instead of blocking" {
+        $t = Call "shell_exec" @{ command = 'Start-Sleep -Seconds 6; Write-Output "late-ok"'; timeout_ms = 1500 } 16
+        Assert ($t -match "job-[0-9-]+") "no job id"
+        Assert ($t -match "still running") "expected still-running notice"
+    }
+    Check "background job finishes and can be polled by offset" {
+        $start = Call "job_start" @{ command = 'Write-Output "bg-ok"' } 17
+        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        Assert ($jobId) "no job id in: $start"
+        $state = $null
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $state = Call "job_query" @{ job_id = $jobId; offset = 0 } 18
+            if ($state -match '"done": true') { break }
+        }
+        Assert ($state -match '"done": true') "job never finished"
+        Assert ($state -match "bg-ok") "output missing"
+        Assert ($state -match "next_offset") "offset missing"
+    }
+    Check "job_cancel kills the process tree" {
+        # Track this job's own child PIDs: unrelated node.exe processes (editors,
+        # other agents) are always running on this machine and must not be counted.
+        $baseline = @(Get-Process node -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+        $start = Call "job_start" @{ command = 'node -e "setInterval(()=>{},1000)"' } 19
+        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        Assert ($jobId) "no job id in: $start"
+        $child = @()
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Milliseconds 300
+            $child = @(Get-Process node -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty Id | Where-Object { $baseline -notcontains $_ })
+            if ($child.Count -gt 0) { break }
+        }
+        if ($child.Count -eq 0) { throw "node child never started" }
+        $null = Call "job_cancel" @{ job_id = $jobId } 20
+        $alive = @()
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 300
+            $alive = @(Get-Process -Id $child -ErrorAction SilentlyContinue)
+            if ($alive.Count -eq 0) { break }
+        }
+        Assert ($alive.Count -eq 0) ("child pids still alive: " + ($alive.Id -join ","))
+    }
+    Check "native tool output is decoded to UTF-8" {
+        # cmd.exe emits CP936 on a Chinese Windows; the server must return UTF-8.
+        $t = Call "shell_exec" @{ command = 'cmd /d /s /c "echo 编码测试"'; timeout_ms = 20000 } 23
+        Assert ($t -match "编码测试") "GBK output was not decoded: $t"
+    }
+    Check "non-interactive stdin is already at EOF (adb-style hang)" {
+        $t = Call "shell_exec" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "eof=$($null -eq $l)"'; timeout_ms = 15000 } 24
+        Assert ($t -match "eof=True") "stdin was not at EOF: $t"
+    }
+    Check "exited child does not block on inherited handles" {
+        # Start-Process leaves a detached process behind; the call must still end.
+        $t = Call "shell_exec" @{ command = "Start-Process -FilePath node -ArgumentList '-e','setInterval(()=>{},1000)' -WindowStyle Hidden; Write-Output spawned"; timeout_ms = 20000 } 25
+        Assert ($t -match "spawned") "call did not return after child exit: $t"
+        Start-Sleep -Milliseconds 500
+        & taskkill /F /IM node.exe 2>$null | Out-Null
+    }
+    Check "audit log recorded calls" {
+        $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue
+        Assert ($log -match '"tool":"shell_exec"') "shell_exec not audited"
+        Assert ($log -match '"tool":"apply_patch"') "apply_patch not audited"
+    }
+    Check "health is loopback only" {
+        $h = Invoke-RestMethod -Uri "$base/health" -TimeoutSec 5 -NoProxy
+        Assert ($h.status -eq "ok") "health not ok"
+        try {
+            Invoke-RestMethod -Uri "$base/health" -Headers @{ Host = "example.com" } -TimeoutSec 5 -NoProxy | Out-Null
+            throw "non-loopback host accepted"
+        } catch {
+            if ($_.Exception.Message -eq "non-loopback host accepted") { throw }
+        }
+    }
+}
+finally {
+    if ($proc -and -not $proc.HasExited) { $proc | Stop-Process -Force }
+    $failed = @($results | Where-Object { -not $_.Ok })
+    Write-Host ""
+    Write-Host ("{0}/{1} checks passed" -f ($results.Count - $failed.Count), $results.Count)
+    if ($failed.Count -gt 0) {
+        $failed | ForEach-Object { Write-Host ("  failed: " + $_.Name + " -> " + $_.Detail) -ForegroundColor Red }
+    }
+    if ($KeepArtifacts) {
+        Write-Host "artifacts kept at $work"
+    } else {
+        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    }
+    if ($failed.Count -gt 0) { exit 1 }
+}

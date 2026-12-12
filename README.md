@@ -1,0 +1,165 @@
+# web2local-mcp
+
+A local MCP server that gives **any MCP-capable AI client** read / edit / shell / job
+access to this Windows machine. One Go binary, no Python or Node runtime.
+
+It was built for **Gemini web** (Developer Mode / custom MCP app, "task mode"), but
+nothing in it is Gemini-specific: the transport is plain MCP Streamable HTTP over a
+JSON-RPC POST, so claude.ai connectors, Claude Code, Codex, Cursor, VS Code, Cline and
+Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md).
+
+> Status: v0.1, self-verified end to end (23/23 closed-loop checks) but **not yet
+> exercised against a hosted client**. Treat the first run as an experiment on a
+> machine you can afford to break.
+
+## Design
+
+- **Official MCP only.** No browser extension, no web-API interception, no reverse
+  proxy. A hosted client reaches the server over HTTPS, so the server binds loopback
+  and is published by a tunnel.
+- **No orchestrator.** Planning, retries and fan-out belong to the calling model. This
+  server only provides process handles (`job_*`) and model profiles.
+- **Async by default.** Anything slow returns a `job_id`; hosted clients have request
+  timeouts (Cloudflare ~100 s) and latency guardrails.
+- **Reversible writes.** `apply_patch` snapshots bytes before writing; `rollback`
+  restores them.
+- **One shell, chosen by the operator.** `-shell pwsh|bash`. The model never picks a
+  shell; the tool description it reads is generated for the configured one. PowerShell
+  5.1 and `cmd.exe` are deliberately unsupported.
+- **No approval prompt by default.** Writes and commands run automatically. Confirmation,
+  when it happens, is the client's own UI (Gemini shows Allow/Deny based on the tool
+  annotations). The one guardrail is a delete hook.
+
+## Tools (12)
+
+| Tool | Hints | Purpose |
+|---|---|---|
+| `workspace_info` | read-only | tree + git status + diff stat |
+| `read_files` | read-only | up to 8 files / line ranges, returns `sha256:<16hex>` per file |
+| `search_code` | read-only | regex, glob, context, hit cap |
+| `git_diff` | read-only | working tree / staged / base ref |
+| `list_models` | read-only | configured model profiles with capability descriptions |
+| `apply_patch` | destructive | atomic multi-file edit, CAS via `expected_sha256`, create/append |
+| `rollback` | destructive | restore the latest (or named) snapshot |
+| `shell_exec` | destructive, open-world | run a command, wait briefly, hand back a `job_id` if still running |
+| `job_start` | destructive, open-world | background command or a model profile |
+| `job_query` | read-only | status / exit code / output by byte offset / long-poll |
+| `job_input` | destructive | write to a running job's stdin |
+| `job_cancel` | destructive | terminate the whole process tree |
+
+Read tools carry `readOnlyHint: true` (no confirmation in clients that honour hints).
+Writes and commands carry `destructiveHint` / `openWorldHint`.
+
+## Build and run
+
+```powershell
+go build -o web2local-mcp.exe .
+
+# expose one project directory
+.\web2local-mcp.exe --root "D:\path\to\project"
+
+# several roots
+.\web2local-mcp.exe --root "D:\proj-a" --root "D:\proj-b"
+
+# Git Bash instead of PowerShell
+.\web2local-mcp.exe --root "D:\proj" --shell bash
+```
+
+Defaults: listen `127.0.0.1:8787`, key `.runtime\secret.key`, audit
+`.runtime\audit.jsonl`, job output `.runtime\jobs\`.
+
+The MCP endpoint is `http://127.0.0.1:8787/mcp/<key>`. The operator console is
+`http://127.0.0.1:8787/ui` (loopback only, never reachable through the tunnel).
+
+## Publish
+
+The public endpoint needs a stable HTTPS host, because the client connects from the
+vendor's servers:
+
+```powershell
+tailscale funnel --bg 8787        # enable; needs a tailnet-level approval once
+tailscale funnel status
+tailscale funnel --https=443 off  # disable
+```
+
+`https://<machine>.<tailnet>.ts.net/mcp/<key>` is then the URL to register. The console
+has the same on/off switch, behind a provider interface (`-tunnel tailscale|none`) so a
+Cloudflare Named Tunnel provider can be added without touching the MCP layer.
+
+Register it in Gemini at `gemini.google.com/devmode` (or Settings → Connected Apps),
+transport **Streamable HTTP**, then mention `@<app name>` once per new chat.
+
+## Model profiles
+
+`profiles.json` (or `-profiles <path>`) declares local CLI agents. `command` is an
+**argv array executed without a shell**, and `{model}` / `{prompt}` are substituted:
+
+```json
+{
+  "profiles": [
+    {
+      "name": "pi-qwen-a3b",
+      "backend": "pi",
+      "model": "office/group/qwen4-35b-a3b",
+      "description": "Qwen4-35B-A3B routing group. 409k context, reasoning on, cheap.",
+      "tags": ["cheap", "fast", "coding"],
+      "command": ["pi", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
+    }
+  ]
+}
+```
+
+`description` is shown to the model by `list_models`, so write it as capability
+guidance. The shipped `profiles.json` is an example; it points at a local model router
+and will not work unmodified.
+
+## Verify without an AI client
+
+```powershell
+pwsh -File scripts\selftest.ps1
+```
+
+Starts its own instance on a free port with a throwaway workspace, then checks the
+handshake, tool annotations, read/edit/rollback, path escapes, the delete hook,
+async start/poll/cancel with a real process-tree kill, GBK decoding of native tool
+output, stdin EOF behaviour, detached-child handling, the audit log and the
+loopback-only endpoints. 23 checks.
+
+## Safety model
+
+Read this before exposing it to the internet.
+
+- **The URL key is the only credential.** Anyone who obtains
+  `.../mcp/<43-char-key>` can read, write and execute as your user. Treat it as a
+  password: it must not appear in screenshots, issues or chat logs.
+- **Not a sandbox.** Commands run with your user rights. Use a VM or a separate
+  account for untrusted work.
+- **Path tools are confined to `--root`**, symlinks are resolved before the check, and
+  `.git` / `.runtime` / `.mcp-trash` are refused.
+- **Delete hook:** commands containing a delete verb are inspected before running;
+  targets outside the workspace, the workspace root itself, control files and
+  shell-variable paths are refused. Deleting inside the workspace is allowed, or
+  builds could not clean up. This is a heuristic, not a sandbox.
+- **`apply_patch` refuses content containing `[REDACTED`.**
+- **Output is decoded**, not redacted: if a file contains a secret, the model may see
+  it. The audit log truncates and masks obvious credential patterns, but is not a
+  guarantee.
+- Child shells get a filtered environment (variables whose names look like
+  `*_KEY` / `*_SECRET` / `*_TOKEN` / `*PASSWORD*` are dropped), `NO_COLOR=1`,
+  `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8`.
+
+## Platform notes
+
+- Windows 10/11. Process trees are killed with a Job Object
+  (`KILL_ON_JOB_CLOSE`) and `taskkill /T /F` as a fallback.
+- On a Chinese-locale Windows, PowerShell output is forced to UTF-8 (input, output and
+  pipeline encoding, no BOM); captured bytes that are still not valid UTF-8 are decoded
+  as GB18030, because native tools such as `ping`, `ipconfig` and `cmd` ignore the
+  console encoding.
+- Non-interactive jobs get `NUL` as stdin. Without that, PowerShell shims such as
+  `pi.ps1` (which test `$MyInvocation.ExpectingInput`) and `adb shell` block forever
+  waiting for EOF.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

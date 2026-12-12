@@ -1,0 +1,529 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	serverName        = "web2local-mcp"
+	serverVersion     = "0.1.0"
+	maxMCPBodyDefault = 16 << 20
+	latestProtocol    = "2025-11-25"
+)
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ";") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+type config struct {
+	roots        []string
+	listen       string
+	keyFile      string
+	auditPath    string
+	maxBody      int64
+	maxJobs      int
+	tunnelKind   string
+	localPort    int
+	shell        string
+	profilesPath string
+}
+
+type server struct {
+	roots       []string
+	key         string
+	keyPath     string
+	auditPath   string
+	maxBody     int64
+	audit       *auditLog
+	jobs        *jobManager
+	guard       *commandGuard
+	shell       string
+	profiles    *profileStore
+	patchMu     sync.Mutex
+	started     time.Time
+	tools       []*toolSpec
+	toolsByName map[string]*toolSpec
+	ui          *localUI
+}
+
+func main() {
+	var cfg config
+	var roots multiFlag
+	var denyPatterns multiFlag
+	var maxBodyMB int64
+	var noDefaultDeny bool
+
+	flag.Var(&roots, "root", "allowed workspace root (repeatable). Defaults to the current directory")
+	flag.StringVar(&cfg.listen, "listen", "127.0.0.1:8787", "listen address")
+	flag.StringVar(&cfg.keyFile, "key-file", filepath.Join(".runtime", "secret.key"), "path to the bearer key file (created if missing)")
+	flag.StringVar(&cfg.auditPath, "audit", filepath.Join(".runtime", "audit.jsonl"), "path to the JSONL audit log")
+	flag.Int64Var(&maxBodyMB, "max-body-mb", 16, "maximum request body size in MiB")
+	flag.IntVar(&cfg.maxJobs, "max-jobs", 4, "maximum number of concurrently running jobs")
+	flag.Var(&denyPatterns, "deny", "extra regex; matching commands are refused (repeatable)")
+	flag.BoolVar(&noDefaultDeny, "no-default-deny", false, "disable the built-in destructive-command deny list")
+	flag.StringVar(&cfg.shell, "shell", "pwsh", "shell for shell_exec and job_start: pwsh or bash")
+	flag.StringVar(&cfg.profilesPath, "profiles", "profiles.json", "path to profiles.json (missing file = feature disabled)")
+	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
+	flag.Parse()
+
+	if maxBodyMB < 1 {
+		maxBodyMB = 1
+	}
+	cfg.maxBody = maxBodyMB << 20
+
+	if len(roots) == 0 {
+		roots = []string{"."}
+	}
+	for _, r := range roots {
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			log.Fatalf("resolve root %q: %v", r, err)
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			log.Fatalf("root %q is not a directory", r)
+		}
+		cfg.roots = append(cfg.roots, abs)
+	}
+
+	key, err := loadOrCreateKey(cfg.keyFile)
+	if err != nil {
+		log.Fatalf("key file: %v", err)
+	}
+	if abs, absErr := filepath.Abs(cfg.keyFile); absErr == nil {
+		cfg.keyFile = abs
+	}
+	if abs, absErr := filepath.Abs(cfg.auditPath); absErr == nil {
+		cfg.auditPath = abs
+	}
+
+	audit, err := newAuditLog(cfg.auditPath)
+	if err != nil {
+		log.Fatalf("audit log: %v", err)
+	}
+	defer audit.Close()
+
+	jobs, err := newJobManager(filepath.Join(filepath.Dir(cfg.keyFile), "jobs"), cfg.maxJobs)
+	if err != nil {
+		log.Fatalf("job manager: %v", err)
+	}
+
+	// Validate the configured shell early so a bad -shell value fails at
+	// startup instead of on the first tool call.
+	if _, err := resolveShell(cfg.shell, false); err != nil {
+		log.Fatalf("shell: %v", err)
+	}
+
+	profiles, err := loadProfiles(cfg.profilesPath)
+	if err != nil {
+		log.Fatalf("profiles: %v", err)
+	}
+
+	s := &server{
+		roots:     cfg.roots,
+		key:       key,
+		keyPath:   cfg.keyFile,
+		auditPath: cfg.auditPath,
+		maxBody:   cfg.maxBody,
+		audit:     audit,
+		jobs:      jobs,
+		guard:     newCommandGuard(denyPatterns, !noDefaultDeny),
+		shell:     cfg.shell,
+		profiles:  profiles,
+		started:   time.Now(),
+	}
+	s.tools = buildTools(cfg.shell)
+	s.toolsByName = make(map[string]*toolSpec, len(s.tools))
+	for _, t := range s.tools {
+		s.toolsByName[t.Name] = t
+	}
+
+	// The console is optional: without a tunnel provider the UI still renders,
+	// just with the public-access controls disabled.
+	if provider, perr := NewTunnelProvider(cfg.tunnelKind, listenPort(cfg.listen)); perr != nil {
+		log.Fatalf("tunnel: %v", perr)
+	} else if provider != nil {
+		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion}
+	} else {
+		s.ui = &localUI{server: s, version: serverVersion}
+	}
+
+	handler := s.routes()
+	httpServer := &http.Server{
+		Addr:              cfg.listen,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+
+	fmt.Fprintf(os.Stderr, "[%s] version=%s roots=%v\n", serverName, serverVersion, cfg.roots)
+	fmt.Fprintf(os.Stderr, "[%s] mcp endpoint: http://%s/mcp/<key>\n", serverName, cfg.listen)
+	fmt.Fprintf(os.Stderr, "[%s] health:       http://%s/health (loopback only)\n", serverName, cfg.listen)
+	fmt.Fprintf(os.Stderr, "[%s] key file:     %s\n", serverName, cfg.keyFile)
+
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("listen: %v", err)
+	}
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/mcp/", s.handleMCP)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/ui", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	if s.ui != nil {
+		s.ui.register(mux)
+	}
+	return mux
+}
+
+func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRequest(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	payload := map[string]any{
+		"status":  "ok",
+		"name":    serverName,
+		"version": serverVersion,
+		"uptime":  time.Since(s.started).Round(time.Second).String(),
+		"roots":   s.roots,
+		"tools":   len(s.tools),
+		"shell":   s.shell,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// listenPort extracts the port from a listen address for the tunnel provider.
+func listenPort(addr string) int {
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		if p, err := strconv.Atoi(addr[i+1:]); err == nil {
+			return p
+		}
+	}
+	return 8787
+}
+
+func isLoopbackRequest(r *http.Request) bool {
+	for _, h := range []string{
+		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+		"CF-Connecting-IP", "X-Real-IP", "True-Client-IP", "Forwarded", "Via",
+	} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/mcp/") {
+		http.NotFound(w, r)
+		return
+	}
+	got := strings.TrimPrefix(r.URL.Path, "/mcp/")
+	if len(got) != len(s.key) || subtle.ConstantTimeCompare([]byte(got), []byte(s.key)) != 1 {
+		http.NotFound(w, r)
+		return
+	}
+	// A browser page cannot know the key, but if the key leaks we still do not
+	// want arbitrary origins driving this server. Server-to-server calls from
+	// Gemini carry no Origin header, so only a wrong one is rejected.
+	if origin := r.Header.Get("Origin"); origin != "" && !allowedOrigin(origin) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if v := r.Header.Get("Mcp-Protocol-Version"); v != "" && !supportedProtocolVersion(v) {
+		http.Error(w, "unsupported MCP protocol version", http.StatusBadRequest)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPost:
+		s.handlePost(w, r)
+	case http.MethodGet, http.MethodDelete:
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "this server is stateless; use POST", http.StatusMethodNotAllowed)
+	default:
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func allowedOrigin(origin string) bool {
+	switch strings.TrimSuffix(origin, "/") {
+	case "https://gemini.google.com", "https://gemini.google.com:443",
+		"https://developers.google.com", "https://aistudio.google.com":
+		return true
+	}
+	return false
+}
+
+func supportedProtocolVersion(v string) bool {
+	switch v {
+	case "2025-11-25", "2025-03-26", "2024-11-05":
+		return true
+	}
+	return false
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type contentItem struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolResult struct {
+	Content []contentItem `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+func (s *server) handlePost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "request body too large or unreadable", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	var req rpcRequest
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		// 2025-03-26 clients may batch requests; answer with a JSON array.
+		var batch []rpcRequest
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			writeRPC(w, nil, nil, &rpcError{Code: -32700, Message: "parse error: " + err.Error()})
+			return
+		}
+		responses := make([]rpcResponse, 0, len(batch))
+		for _, one := range batch {
+			if resp := s.dispatch(one); resp != nil {
+				resp.JSONRPC = "2.0"
+				responses = append(responses, *resp)
+			}
+		}
+		if len(responses) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(responses)
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeRPC(w, nil, nil, &rpcError{Code: -32700, Message: "parse error: " + err.Error()})
+		return
+	}
+	if req.Method == "" {
+		writeRPC(w, req.ID, nil, &rpcError{Code: -32600, Message: "invalid request: missing method"})
+		return
+	}
+	if strings.HasPrefix(req.Method, "notifications/") {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if resp := s.dispatch(req); resp != nil {
+		writeRPC(w, resp.ID, resp.Result, resp.Error)
+	} else {
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
+// dispatch handles one JSON-RPC message. It returns nil for notifications.
+func (s *server) dispatch(req rpcRequest) *rpcResponse {
+	switch req.Method {
+	case "initialize":
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		pv := latestProtocol
+		if supportedProtocolVersion(p.ProtocolVersion) {
+			pv = p.ProtocolVersion
+		}
+		return &rpcResponse{ID: req.ID, Result: map[string]any{
+			"protocolVersion": pv,
+			"capabilities": map[string]any{
+				"tools": map[string]any{"listChanged": false},
+			},
+			"serverInfo":   map[string]any{"name": serverName, "version": serverVersion},
+			"instructions": serverInstructions,
+		}}
+
+	case "ping":
+		return &rpcResponse{ID: req.ID, Result: map[string]any{}}
+
+	case "tools/list":
+		tools := make([]map[string]any, 0, len(s.tools))
+		for _, t := range s.tools {
+			tools = append(tools, map[string]any{
+				"name":        t.Name,
+				"title":       t.Title,
+				"description": t.Description,
+				"inputSchema": t.Schema,
+				"annotations": t.Annotations(),
+			})
+		}
+		return &rpcResponse{ID: req.ID, Result: map[string]any{"tools": tools}}
+
+	case "tools/call":
+		return s.toolCall(req)
+
+	default:
+		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}
+	}
+}
+
+func (s *server) toolCall(req rpcRequest) *rpcResponse {
+	var p struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(req.Params, &p); err != nil {
+		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
+	}
+	tool, ok := s.toolsByName[p.Name]
+	if !ok {
+		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool: " + p.Name}}
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	out, terr := tool.Handler(ctx, s, p.Arguments)
+	duration := time.Since(start).Milliseconds()
+
+	if terr != nil {
+		var te *toolError
+		if !errors.As(terr, &te) {
+			te = errf("internal_error", "%v", terr)
+		}
+		s.auditToolCall(p.Name, p.Arguments, duration, false, te.Code+": "+te.Message)
+		payload, _ := json.Marshal(map[string]any{
+			"ok":    false,
+			"error": te,
+		})
+		return &rpcResponse{ID: req.ID, Result: toolResult{
+			Content: []contentItem{{Type: "text", Text: string(payload)}},
+			IsError: true,
+		}}
+	}
+
+	s.auditToolCall(p.Name, p.Arguments, duration, true, "")
+	return &rpcResponse{ID: req.ID, Result: toolResult{
+		Content: []contentItem{{Type: "text", Text: out.Text}},
+	}}
+}
+
+func writeRPC(w http.ResponseWriter, id json.RawMessage, result any, rerr *rpcError) {
+	resp := rpcResponse{JSONRPC: "2.0", ID: id}
+	if rerr != nil {
+		resp.Error = rerr
+	} else {
+		resp.Result = result
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		log.Printf("write response: %v", err)
+	}
+}
+
+func loadOrCreateKey(path string) (string, error) {
+	if b, err := os.ReadFile(path); err == nil {
+		key := strings.TrimSpace(string(b))
+		if len(key) >= 32 {
+			return key, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	key := base64.RawURLEncoding.EncodeToString(raw)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			b, readErr := os.ReadFile(path)
+			if readErr == nil {
+				if existing := strings.TrimSpace(string(b)); len(existing) >= 32 {
+					return existing, nil
+				}
+			}
+		}
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.WriteString(key + "\n"); err != nil {
+		return "", err
+	}
+	return key, nil
+}

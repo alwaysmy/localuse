@@ -1,0 +1,9 @@
+.runtime/
+.mcp-trash/
+*.exe
+*.exe~
+
+# local reference material, not part of the project
+参考/
+参考.zip
+Gemini_plusplus_mcp.zip
