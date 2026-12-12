@@ -394,3 +394,130 @@ func TestExitedCommandDoesNotWaitForInheritedPipe(t *testing.T) {
 	// Clean up the detached node process this test started.
 	_ = exec.Command("taskkill", "/F", "/IM", "node.exe").Run()
 }
+
+func TestResolvePathRejectsDanglingSymlink(t *testing.T) {
+	s := newTestServer(t)
+	root := s.roots[0]
+	link := filepath.Join(root, "dangling")
+	target := filepath.Join(t.TempDir(), "outside", "not-yet-there")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink not permitted: %v", err)
+	}
+	if _, err := s.resolvePath(filepath.Join("dangling", "pwn.txt")); err == nil {
+		t.Fatal("a dangling symlink must not be followed to create files outside the root")
+	}
+}
+
+func TestResolvePathRejectsSpecialSyntax(t *testing.T) {
+	s := newTestServer(t)
+	for _, p := range []string{
+		`\\?\C:\Windows\win.ini`,
+		`\\.\PhysicalDrive0`,
+		`\\server\share\file.txt`,
+		`sub\file.txt:stream`,
+		`secret.key::$DATA`,
+	} {
+		if _, err := s.resolvePath(p); err == nil {
+			t.Fatalf("%q should be rejected", p)
+		}
+	}
+	// A normal drive path must still work.
+	if _, err := s.resolvePath(`C:\Windows\win.ini`); err == nil {
+		t.Fatal("absolute path outside the root must be rejected")
+	}
+}
+
+func TestRejectSpecialPathAllowsNormalPaths(t *testing.T) {
+	for _, p := range []string{
+		`a.txt`, `sub\a.txt`, `sub/a.txt`, `C:\proj\a.txt`, `C:/proj/a.txt`, `..\up.txt`,
+	} {
+		if err := rejectSpecialPath(p); err != nil {
+			t.Fatalf("%q should be allowed: %v", p, err)
+		}
+	}
+}
+
+func TestApplyPatchPreservesCRLF(t *testing.T) {
+	s := newTestServer(t)
+	path := filepath.Join(s.roots[0], "win.txt")
+	original := "line one\r\nline two\r\nline three\r\n"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]any{
+		"edits": []map[string]any{{"path": "win.txt", "old_text": "line two", "new_text": "line TWO"}},
+	})
+	if _, err := handleApplyPatch(context.Background(), s, args); err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	got, _ := os.ReadFile(path)
+	want := "line one\r\nline TWO\r\nline three\r\n"
+	if string(got) != want {
+		t.Fatalf("CRLF not preserved:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestApplyPatchReplacesAllExpectedOccurrences(t *testing.T) {
+	s := newTestServer(t)
+	path := filepath.Join(s.roots[0], "multi.txt")
+	if err := os.WriteFile(path, []byte("x=1\ny=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n := 2
+	args, _ := json.Marshal(map[string]any{
+		"edits": []map[string]any{{"path": "multi.txt", "old_text": "=1", "new_text": "=2", "expect": n}},
+	})
+	if _, err := handleApplyPatch(context.Background(), s, args); err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	got, _ := os.ReadFile(path)
+	if string(got) != "x=2\ny=2\n" {
+		t.Fatalf("only some occurrences were replaced: %q", got)
+	}
+}
+
+func TestApplyPatchDedupesCaseInsensitively(t *testing.T) {
+	s := newTestServer(t)
+	if err := os.WriteFile(filepath.Join(s.roots[0], "Foo.go"), []byte("a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]any{
+		"edits": []map[string]any{
+			{"path": "Foo.go", "old_text": "a", "new_text": "b"},
+			{"path": "foo.go", "old_text": "a", "new_text": "c"},
+		},
+	})
+	_, err := handleApplyPatch(context.Background(), s, args)
+	if err == nil || !strings.Contains(err.Error(), "duplicate_path") {
+		t.Fatalf("expected duplicate_path for case-only difference, got %v", err)
+	}
+}
+
+func TestDeleteGuardDoesNotFlagNormalScripts(t *testing.T) {
+	s := newTestServer(t)
+	s.guard = newCommandGuard(nil, true)
+	// These contain a delete verb plus harmless non-path tokens; they must run.
+	for _, c := range []string{
+		`$ErrorActionPreference='Stop'; Remove-Item dist`,
+		`rm tmp.log && echo "100%"`,
+		`Remove-Item .\build -Recurse -Force; Write-Output done`,
+		`del out.txt`,
+	} {
+		if te := s.checkDeleteAllowed(c, ""); te != nil {
+			t.Fatalf("%q should not be refused: %v", c, te)
+		}
+	}
+}
+
+func TestNormalizeShellPathHandlesUppercaseDrive(t *testing.T) {
+	if got := normalizeShellPath("/C/Users/x"); got != "C:/Users/x" {
+		t.Fatalf("uppercase drive = %q", got)
+	}
+	if got := normalizeShellPath("/c/Users/x"); got != "C:/Users/x" {
+		t.Fatalf("lowercase drive = %q", got)
+	}
+	// MSYS-internal paths are left to the shell.
+	if got := normalizeShellPath("/tmp/x"); got != "" {
+		t.Fatalf("msys path = %q", got)
+	}
+}

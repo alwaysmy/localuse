@@ -37,6 +37,12 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 		if isFlagOrVerb(raw) || isShellKeyword(raw) {
 			continue
 		}
+		// Only path-shaped tokens are candidates. Without this, any command
+		// containing a delete verb inspects every word, so ordinary scripts such
+		// as `$ErrorActionPreference='Stop'; Remove-Item dist` were refused.
+		if !looksLikePath(raw) {
+			continue
+		}
 		// Variable expansion hides the real target ($env:TEMP, %TEMP%).
 		if strings.ContainsAny(raw, "$%`") {
 			return errf("delete_dynamic_path",
@@ -158,6 +164,11 @@ func looksLikePath(tok string) bool {
 	if tok == "" {
 		return false
 	}
+	// Control directories are relative single-component names but must still be
+	// inspected, otherwise `rm -rf .git` slips past the check.
+	if isControlName(tok) {
+		return true
+	}
 	if strings.ContainsAny(tok, `\/`) {
 		return true
 	}
@@ -165,6 +176,16 @@ func looksLikePath(tok string) bool {
 		return true
 	}
 	return pathLike.MatchString(tok)
+}
+
+// isControlName matches the workspace control directories that must always be
+// inspected even when written as a bare relative name.
+func isControlName(tok string) bool {
+	switch strings.ToLower(strings.TrimSuffix(tok, "/")) {
+	case ".git", ".mcp-trash", ".runtime", "secret.key":
+		return true
+	}
+	return false
 }
 
 // normalizeShellPath converts the path dialects the model may emit into
@@ -179,7 +200,12 @@ func normalizeShellPath(p string) string {
 		return ""
 	}
 	if len(p) >= 3 && p[0] == '/' && isAlpha(p[1]) && p[2] == '/' {
-		return string(p[1]-32) + ":" + p[2:]
+		// Git Bash uses /c/... or /C/...; both mean C:.
+		letter := p[1]
+		if letter >= 'a' && letter <= 'z' {
+			letter -= 32
+		}
+		return string(letter) + ":" + p[2:]
 	}
 	if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
 		return ""

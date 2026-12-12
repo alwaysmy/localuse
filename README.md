@@ -8,7 +8,7 @@ nothing in it is Gemini-specific: the transport is plain MCP Streamable HTTP ove
 JSON-RPC POST, so claude.ai connectors, Claude Code, Codex, Cursor, VS Code, Cline and
 Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md).
 
-> Status: v0.1, self-verified end to end (23/23 closed-loop checks) but **not yet
+> Status: v0.1, self-verified end to end (29/29 closed-loop checks) but **not yet
 > exercised against a hosted client**. Treat the first run as an experiment on a
 > machine you can afford to break.
 
@@ -120,10 +120,12 @@ pwsh -File scripts\selftest.ps1
 ```
 
 Starts its own instance on a free port with a throwaway workspace, then checks the
-handshake, tool annotations, read/edit/rollback, path escapes, the delete hook,
-async start/poll/cancel with a real process-tree kill, GBK decoding of native tool
-output, stdin EOF behaviour, detached-child handling, the audit log and the
-loopback-only endpoints. 23 checks.
+handshake (including `2025-06-18`), batch notifications, tool annotations,
+read/edit/rollback (CRLF preserved), path escapes including dangling symlinks, the
+delete hook, async start/poll/cancel with a real process-tree kill, per-stream job
+offsets, GBK decoding of native tool output, stdin EOF behaviour, detached-child
+handling, the console's cross-site guard, the audit log and the loopback-only
+endpoints. 29 checks.
 
 ## Safety model
 
@@ -134,6 +136,9 @@ Read this before exposing it to the internet.
   password: it must not appear in screenshots, issues or chat logs.
 - **Not a sandbox.** Commands run with your user rights. Use a VM or a separate
   account for untrusted work.
+- **The console (`/ui`) is loopback-only and cross-site protected.** Requests must
+  come from loopback with a same-origin `Sec-Fetch-Site` (or none) and, for
+  mutations, an `X-Local-UI: 1` header, so a random web page cannot toggle Funnel.
 - **Path tools are confined to `--root`**, symlinks are resolved before the check, and
   `.git` / `.runtime` / `.mcp-trash` are refused.
 - **Delete hook:** commands containing a delete verb are inspected before running;

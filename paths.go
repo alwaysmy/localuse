@@ -31,6 +31,9 @@ func (s *server) resolvePath(p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errf("invalid_path", "path must not be empty")
 	}
+	if err := rejectSpecialPath(p); err != nil {
+		return "", err
+	}
 	abs := p
 	if !filepath.IsAbs(abs) {
 		abs = filepath.Join(s.roots[0], abs)
@@ -40,9 +43,20 @@ func (s *server) resolvePath(p string) (string, error) {
 	probe := abs
 	var suffix []string
 	for {
-		if _, err := os.Lstat(probe); err == nil {
+		info, err := os.Lstat(probe)
+		if err == nil {
+			// A dangling symlink (or junction) resolves to nothing, so its real
+			// target cannot be verified. Refusing here is what stops
+			// `link/pwn.txt` from creating files outside the workspace.
+			if info.Mode()&os.ModeSymlink != 0 {
+				if _, evalErr := filepath.EvalSymlinks(probe); evalErr != nil {
+					return "", errf("invalid_path",
+						"%q is a symlink whose target does not exist (%v); refusing to follow it", p, evalErr)
+				}
+			}
 			break
-		} else if !os.IsNotExist(err) {
+		}
+		if !os.IsNotExist(err) {
 			return "", errf("invalid_path", "cannot inspect %q: %v", p, err)
 		}
 		parent := filepath.Dir(probe)
@@ -70,6 +84,36 @@ func (s *server) resolvePath(p string) (string, error) {
 		}
 	}
 	return "", errf("path_outside_root", "path %q is outside the allowed roots %v", p, s.roots)
+}
+
+// rejectSpecialPath refuses path syntaxes that bypass normal lexical checks:
+// Win32 device prefixes, UNC shares and NTFS alternate data streams. None of
+// them can name a file inside a workspace root.
+func rejectSpecialPath(p string) error {
+	trimmed := strings.TrimSpace(p)
+	// \\?\C:\x, \\.\PhysicalDrive0
+	if strings.HasPrefix(trimmed, `\\?\`) || strings.HasPrefix(trimmed, `\\.\`) {
+		return errf("invalid_path", "Win32 device paths are not allowed: %q", p)
+	}
+	// UNC share.
+	if strings.HasPrefix(trimmed, `\\`) {
+		return errf("invalid_path", "UNC paths are not allowed: %q", p)
+	}
+	// NTFS alternate data stream: any colon beyond a leading volume colon.
+	// "C:\dir\file.txt:stream" and "file.txt::$DATA" are streams; "C:/dir" and
+	// "C:\dir" are not.
+	rest := trimmed
+	if len(rest) >= 2 && rest[1] == ':' && isDriveLetter(rest[0]) {
+		rest = rest[2:]
+	}
+	if strings.ContainsRune(rest, ':') {
+		return errf("invalid_path", "NTFS alternate data streams are not allowed: %q", p)
+	}
+	return nil
+}
+
+func isDriveLetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
 func hasPathPrefix(p, root string) bool {

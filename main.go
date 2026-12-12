@@ -114,11 +114,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("key file: %v", err)
 	}
+	// Resolve the control files the same way roots are resolved, otherwise a
+	// workspace root that is itself a symlink would not match the protected
+	// path and the key file would become readable through a tool.
 	if abs, absErr := filepath.Abs(cfg.keyFile); absErr == nil {
-		cfg.keyFile = abs
+		cfg.keyFile = resolveExisting(abs)
 	}
 	if abs, absErr := filepath.Abs(cfg.auditPath); absErr == nil {
-		cfg.auditPath = abs
+		cfg.auditPath = resolveExisting(abs)
 	}
 
 	audit, err := newAuditLog(cfg.auditPath)
@@ -235,6 +238,32 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// resolveExisting resolves symlinks for the deepest existing ancestor of p and
+// re-appends the rest, so a not-yet-created file still gets a canonical parent.
+func resolveExisting(p string) string {
+	probe := p
+	var suffix []string
+	for {
+		if _, err := os.Lstat(probe); err == nil {
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			break
+		}
+		suffix = append([]string{filepath.Base(probe)}, suffix...)
+		probe = parent
+	}
+	real := probe
+	if resolved, err := filepath.EvalSymlinks(probe); err == nil {
+		real = resolved
+	}
+	for _, part := range suffix {
+		real = filepath.Join(real, part)
+	}
+	return filepath.Clean(real)
+}
+
 // listenPort extracts the port from a listen address for the tunnel provider.
 func listenPort(addr string) int {
 	if i := strings.LastIndex(addr, ":"); i >= 0 {
@@ -296,10 +325,14 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// allowedOrigin lists browser origins we accept. Server-to-server calls from
+// hosted MCP clients usually send no Origin at all, so this only has to cover
+// admin/debug consoles and other vendors' web apps.
 func allowedOrigin(origin string) bool {
 	switch strings.TrimSuffix(origin, "/") {
 	case "https://gemini.google.com", "https://gemini.google.com:443",
-		"https://developers.google.com", "https://aistudio.google.com":
+		"https://developers.google.com", "https://aistudio.google.com",
+		"https://claude.ai", "https://chatgpt.com", "https://chat.openai.com":
 		return true
 	}
 	return false
@@ -307,7 +340,9 @@ func allowedOrigin(origin string) bool {
 
 func supportedProtocolVersion(v string) bool {
 	switch v {
-	case "2025-11-25", "2025-03-26", "2024-11-05":
+	// 2025-06-18 is the current published revision; several hosted clients
+	// still send it even after we advertise something newer.
+	case "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05":
 		return true
 	}
 	return false
@@ -362,7 +397,11 @@ func (s *server) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 		responses := make([]rpcResponse, 0, len(batch))
 		for _, one := range batch {
-			if resp := s.dispatch(one); resp != nil {
+			// Notifications inside a batch get no reply at all (JSON-RPC 2.0).
+			if isNotification(one) {
+				continue
+			}
+			if resp := s.dispatchCtx(r.Context(), one); resp != nil {
 				resp.JSONRPC = "2.0"
 				responses = append(responses, *resp)
 			}
@@ -383,19 +422,38 @@ func (s *server) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, req.ID, nil, &rpcError{Code: -32600, Message: "invalid request: missing method"})
 		return
 	}
-	if strings.HasPrefix(req.Method, "notifications/") {
+	if isNotification(req) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	if resp := s.dispatch(req); resp != nil {
+	if resp := s.dispatchCtx(r.Context(), req); resp != nil {
 		writeRPC(w, resp.ID, resp.Result, resp.Error)
 	} else {
 		w.WriteHeader(http.StatusAccepted)
 	}
 }
 
+// isNotification reports whether a message is a JSON-RPC notification, i.e. it
+// has no id. Such messages must never receive a response, including inside a
+// batch.
+func isNotification(req rpcRequest) bool {
+	if strings.HasPrefix(req.Method, "notifications/") {
+		return true
+	}
+	return len(bytes.TrimSpace(req.ID)) == 0
+}
+
 // dispatch handles one JSON-RPC message. It returns nil for notifications.
 func (s *server) dispatch(req rpcRequest) *rpcResponse {
+	return s.dispatchCtx(context.Background(), req)
+}
+
+// dispatchCtx is dispatch with the caller's context, so a client disconnect
+// cancels a running tool instead of leaving it to finish on its own.
+func (s *server) dispatchCtx(parent context.Context, req rpcRequest) *rpcResponse {
+	if isNotification(req) {
+		return nil
+	}
 	switch req.Method {
 	case "initialize":
 		var p struct {
@@ -432,14 +490,14 @@ func (s *server) dispatch(req rpcRequest) *rpcResponse {
 		return &rpcResponse{ID: req.ID, Result: map[string]any{"tools": tools}}
 
 	case "tools/call":
-		return s.toolCall(req)
+		return s.toolCall(req, parent)
 
 	default:
 		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}
 	}
 }
 
-func (s *server) toolCall(req rpcRequest) *rpcResponse {
+func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -453,7 +511,7 @@ func (s *server) toolCall(req rpcRequest) *rpcResponse {
 	}
 
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 120*time.Second)
 	defer cancel()
 
 	out, terr := tool.Handler(ctx, s, p.Arguments)

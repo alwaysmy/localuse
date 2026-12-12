@@ -230,10 +230,11 @@ func buildTools(shell string) []*toolSpec {
 			Description: "Return job status, exit code and output. Pass an offset to read only new bytes since the previous poll (cheap, no confirmation). Omit job_id to list all jobs. Use wait_ms for a short long-poll instead of busy-looping.",
 			ReadOnly:    true,
 			Schema: obj(map[string]any{
-				"job_id":    str("Job id; omit to list all jobs"),
-				"offset":    map[string]any{"type": "integer", "description": "Byte offset returned by the previous poll; omit for a tail view"},
-				"max_bytes": integer("Output budget in bytes (max 65536)", 16384),
-				"wait_ms":   integer("Long-poll up to this many milliseconds for completion (max 30000)", 0),
+				"job_id":     str("Job id; omit to list all jobs"),
+				"offset":     map[string]any{"type": "integer", "description": "stdout byte offset from the previous poll; omit for a tail view"},
+				"err_offset": map[string]any{"type": "integer", "description": "stderr byte offset from the previous poll; independent of offset"},
+				"max_bytes":  integer("Output budget in bytes (max 65536)", 16384),
+				"wait_ms":    integer("Long-poll until completion or new output on either stream (max 30000)", 0),
 			}),
 			Handler: handleJobQuery,
 		},
@@ -355,7 +356,11 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(c, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_PAGER=cat", "GIT_CONFIG_NOSYSTEM=1")
+	// WaitDelay bounds how long Wait blocks after the context is cancelled while
+	// a pipe is still open — the classic "git spawned a pager" hang.
+	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -477,7 +482,7 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 		Pattern       string `json:"pattern"`
 		Path          string `json:"path"`
 		Glob          string `json:"glob"`
-		Context       int    `json:"context"`
+		Context       *int   `json:"context"`
 		MaxHits       int    `json:"max_hits"`
 		CaseSensitive bool   `json:"case_sensitive"`
 	}
@@ -490,8 +495,12 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 	if a.MaxHits <= 0 || a.MaxHits > 300 {
 		a.MaxHits = 60
 	}
-	if a.Context < 0 || a.Context > 10 {
-		a.Context = 2
+	contextLines := 2
+	if a.Context != nil {
+		contextLines = *a.Context
+		if contextLines < 0 || contextLines > 10 {
+			contextLines = 2
+		}
 	}
 	expr := a.Pattern
 	if !a.CaseSensitive {
@@ -553,12 +562,12 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 			}
 			hits++
 			rel := s.relative(p)
-			if a.Context > 0 {
-				from := i - a.Context
+			if contextLines > 0 {
+				from := i - contextLines
 				if from < 0 {
 					from = 0
 				}
-				to := i + a.Context + 1
+				to := i + contextLines + 1
 				if to > len(lines) {
 					to = len(lines)
 				}

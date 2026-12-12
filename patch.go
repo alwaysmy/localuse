@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -60,10 +61,14 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 		if isProtected(abs, protected) {
 			return toolOutput{}, errf("protected_path", "%s is a control file and cannot be modified", s.relative(abs))
 		}
-		if seen[abs] {
+		dedupeKey := abs
+		if runtime.GOOS == "windows" {
+			dedupeKey = strings.ToLower(abs)
+		}
+		if seen[dedupeKey] {
 			return toolOutput{}, errf("duplicate_path", "%s appears more than once in this patch", s.relative(abs))
 		}
-		seen[abs] = true
+		seen[dedupeKey] = true
 
 		var before []byte
 		existed := fileExists(abs)
@@ -107,11 +112,13 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 			if !existed {
 				return toolOutput{}, errf("not_found", "%s does not exist; pass create:true to create it", s.relative(abs))
 			}
-			oldText := normalizeNewlines(op.OldText)
-			if oldText == "" {
+			if strings.TrimSpace(op.OldText) == "" {
 				return toolOutput{}, errf("invalid_args", "%s: old_text must not be empty (pass create:true for new files, append:true to extend)", s.relative(abs))
 			}
+			crlf := usesCRLF(before)
 			content := normalizeNewlines(string(before))
+			oldText := normalizeNewlines(op.OldText)
+			newText := normalizeNewlines(op.NewText)
 			count := strings.Count(content, oldText)
 			want := 1
 			if op.Expect != nil {
@@ -122,7 +129,12 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 					"%s: old_text matched %d times, expected %d; include more surrounding context to make it unique",
 					s.relative(abs), count, want)
 			}
-			after = []byte(strings.Replace(content, oldText, op.NewText, 1))
+			// Replace exactly `want` occurrences, not a hard-coded 1.
+			replaced := strings.Replace(content, oldText, newText, want)
+			after = []byte(replaced)
+			if crlf {
+				after = []byte(toCRLF(replaced))
+			}
 		}
 
 		if strings.Contains(string(after), "[REDACTED") {
@@ -194,8 +206,32 @@ func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolO
 	return toolOutput{Text: b.String()}, nil
 }
 
+// usesCRLF reports whether the file's newlines are predominantly CRLF, so a
+// one-line edit does not rewrite every line ending and destroy the git diff.
+func usesCRLF(b []byte) bool {
+	const lf = byte(10)
+	const cr = byte(13)
+	crlf := 0
+	bareLF := 0
+	for i := 0; i < len(b); i++ {
+		if b[i] != lf {
+			continue
+		}
+		if i > 0 && b[i-1] == cr {
+			crlf++
+		} else {
+			bareLF++
+		}
+	}
+	return crlf > bareLF
+}
+
+func toCRLF(s string) string {
+	return strings.ReplaceAll(s, string(rune(10)), string([]byte{13, 10}))
+}
+
 func normalizeNewlines(s string) string {
-	return strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, string([]byte{13, 10}), string(rune(10)))
 }
 
 var _ = filepath.Separator

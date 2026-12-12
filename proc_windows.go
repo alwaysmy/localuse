@@ -63,8 +63,11 @@ func assignToJob(jobObj uintptr, pid int) error {
 var _ = sync.Once{}
 
 func killProcessTree(j *job) {
-	if j.jobObj != 0 {
-		_ = windows.TerminateJobObject(windows.Handle(j.jobObj), 1)
+	j.mu.Lock()
+	handle := j.jobObj
+	j.mu.Unlock()
+	if handle != 0 {
+		_ = windows.TerminateJobObject(windows.Handle(handle), 1)
 		return
 	}
 	if j.pid <= 0 {
@@ -74,11 +77,15 @@ func killProcessTree(j *job) {
 }
 
 func closeJobObject(j *job) {
-	if j.jobObj == 0 {
+	j.mu.Lock()
+	handle := j.jobObj
+	j.jobObj = 0
+	j.mu.Unlock()
+	if handle == 0 {
 		return
 	}
 	j.closeOnce.Do(func() {
-		_ = windows.TerminateJobObject(windows.Handle(j.jobObj), 1)
-		_ = windows.CloseHandle(windows.Handle(j.jobObj))
+		_ = windows.TerminateJobObject(windows.Handle(handle), 1)
+		_ = windows.CloseHandle(windows.Handle(handle))
 	})
 }

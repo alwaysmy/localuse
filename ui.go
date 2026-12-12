@@ -134,9 +134,53 @@ func firstSentence(s string) string {
 	return s
 }
 
-func (u *localUI) handleUI(w http.ResponseWriter, r *http.Request) {
+// guardUI is the single gate for the console. isLoopbackRequest blocks tunnel
+// traffic; localUIOnly additionally blocks cross-site requests from any page
+// open in the user's own browser, which is otherwise enough to POST
+// /ui/api/tunnel/enable with mode:"no-cors".
+func guardUI(w http.ResponseWriter, r *http.Request) bool {
 	if !isLoopbackRequest(r) {
 		http.Error(w, "forbidden: the local console is loopback-only", http.StatusForbidden)
+		return false
+	}
+	if !sameOriginUIRequest(r) {
+		http.Error(w, "forbidden: cross-site request to the local console", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// sameOriginUIRequest accepts a request only when the browser says it came from
+// this page. A non-browser client may omit the headers entirely.
+func sameOriginUIRequest(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		switch site {
+		case "same-origin", "none":
+		case "same-site", "cross-site":
+			return false
+		default:
+			return false
+		}
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		host := origin
+		if i := strings.Index(host, "://"); i >= 0 {
+			host = host[i+3:]
+		}
+		if host != r.Host {
+			return false
+		}
+	}
+	// Mutating calls also require the custom header, which a cross-origin
+	// fetch cannot set without a CORS preflight this server never approves.
+	if r.Method == http.MethodPost && r.Header.Get("X-Local-UI") != "1" {
+		return false
+	}
+	return true
+}
+
+func (u *localUI) handleUI(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -145,16 +189,14 @@ func (u *localUI) handleUI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *localUI) handleState(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !guardUI(w, r) {
 		return
 	}
 	writeJSON(w, u.state())
 }
 
 func (u *localUI) handleJobs(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !guardUI(w, r) {
 		return
 	}
 	writeJSON(w, u.jobSummaries())
@@ -162,8 +204,7 @@ func (u *localUI) handleJobs(w http.ResponseWriter, r *http.Request) {
 
 func (u *localUI) handleTunnel(enable bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackRequest(r) {
-			http.Error(w, "forbidden", http.StatusForbidden)
+		if !guardUI(w, r) {
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -260,8 +301,23 @@ var uiTemplate = template.Must(template.New("ui").Parse(`<!doctype html>
 
 <script>
 const $ = (id) => document.getElementById(id);
-function kv(el, rows) {
-  el.innerHTML = rows.map(([k, v]) => '<div>' + k + '</div><div><code>' + (v ?? '') + '</code></div>').join('');
+// Build DOM nodes instead of interpolating strings into innerHTML: job commands,
+// tunnel output and file paths are attacker-influenced text.
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  if (cls) n.className = cls;
+  return n;
+}
+function kv(target, rows) {
+  target.replaceChildren();
+  for (const [k, v, asHtml] of rows) {
+    target.appendChild(el('div', k));
+    const cell = el('div');
+    if (asHtml) cell.innerHTML = v;          // only our own constant markup
+    else cell.appendChild(el('code', v ?? ''));
+    target.appendChild(cell);
+  }
 }
 function hints(t) {
   const h = [];
@@ -286,22 +342,39 @@ async function refresh() {
   } else {
     kv($('tunnel'), [
       ['Provider', t.provider],
-      ['Status', t.enabled ? '<span class="ok">published</span>' : '<span class="muted">not published</span>'],
+      ['Status', t.enabled ? '<span class="ok">published</span>' : '<span class="muted">not published</span>', true],
       ['Public URL', t.public_url || '—'],
       ['Detail', (t.detail || '').slice(0, 300)],
     ]);
   }
-  $('tools').querySelector('tbody').innerHTML = (s.tools || []).map(t =>
-    '<tr><td><code>' + t.name + '</code></td><td>' + hints(t) + '</td><td class="muted">' + (t.description || '') + '</td></tr>').join('');
-  $('jobs').querySelector('tbody').innerHTML = (s.jobs || []).map(j =>
-    '<tr><td><code>' + j.id + '</code></td><td>' + j.status + '</td><td>' + (j.exit_code ?? '—') +
-    '</td><td>' + j.started_at + '</td><td><code>' + (j.command || '') + '</code></td></tr>').join('');
+  const toolBody = $('tools').querySelector('tbody');
+  toolBody.replaceChildren();
+  for (const t of (s.tools || [])) {
+    const tr = el('tr');
+    const nameCell = el('td');
+    nameCell.appendChild(el('code', t.name));
+    const hintCell = el('td');
+    hintCell.innerHTML = hints(t);
+    tr.append(nameCell, hintCell, el('td', t.description || '', 'muted'));
+    toolBody.appendChild(tr);
+  }
+  const jobBody = $('jobs').querySelector('tbody');
+  jobBody.replaceChildren();
+  for (const j of (s.jobs || [])) {
+    const tr = el('tr');
+    const idCell = el('td');
+    idCell.appendChild(el('code', j.id));
+    const cmdCell = el('td');
+    cmdCell.appendChild(el('code', j.command || ''));
+    tr.append(idCell, el('td', j.status), el('td', j.exit_code ?? '—'), el('td', j.started_at), cmdCell);
+    jobBody.appendChild(tr);
+  }
 }
 async function toggle(action) {
   $('msg').textContent = action === 'enable' ? 'enabling…' : 'disabling…';
   $('btn-enable').disabled = $('btn-disable').disabled = true;
   try {
-    const r = await fetch('/ui/api/tunnel/' + action, { method: 'POST' });
+    const r = await fetch('/ui/api/tunnel/' + action, { method: 'POST', headers: { 'X-Local-UI': '1' } });
     const j = await r.json();
     $('msg').textContent = j.ok ? 'done' : ('error: ' + (j.error || 'unknown'));
     if (j.state) renderState(j.state);
@@ -316,7 +389,7 @@ function renderState(s) {
   const t = s.tunnel || { provider: 'disabled' };
   kv($('tunnel'), [
     ['Provider', t.provider],
-    ['Status', t.enabled ? '<span class="ok">published</span>' : '<span class="muted">not published</span>'],
+    ['Status', t.enabled ? '<span class="ok">published</span>' : '<span class="muted">not published</span>', true],
     ['Public URL', t.public_url || '—'],
     ['Detail', (t.detail || '').slice(0, 300)],
   ]);

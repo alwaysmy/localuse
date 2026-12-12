@@ -226,6 +226,69 @@ try {
         Start-Sleep -Milliseconds 500
         & taskkill /F /IM node.exe 2>$null | Out-Null
     }
+    Check "protocol 2025-06-18 is accepted" {
+        $r = Invoke-RestMethod -Uri $mcp -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes(
+            '{"jsonrpc":"2.0","id":30,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"selftest","version":"1"}}}')) `
+            -ContentType "application/json; charset=utf-8" `
+            -Headers @{ "Mcp-Protocol-Version" = "2025-06-18" } -TimeoutSec 30 -NoProxy
+        Assert ($r.result.protocolVersion -eq "2025-06-18") "got $($r.result.protocolVersion)"
+    }
+    Check "batch with a notification returns no error for it" {
+        $body = '[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":31,"method":"ping"}]'
+        $r = Invoke-RestMethod -Uri $mcp -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) `
+            -ContentType "application/json; charset=utf-8" -TimeoutSec 30 -NoProxy
+        Assert ($r.Count -eq 1) "expected exactly one response, got $($r.Count)"
+        Assert ($r[0].id -eq 31) "wrong response id: $($r[0].id)"
+        Assert ($null -eq $r[0].error) "notification produced an error: $($r[0].error.message)"
+    }
+    Check "job_input defaults append_newline to true" {
+        $start = Call "job_start" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "got=$l"'; interactive = $true } 32
+        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        Start-Sleep -Milliseconds 800
+        $null = Call "job_input" @{ job_id = $jobId; input = "abc" } 33
+        $state = $null
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 300
+            $state = Call "job_query" @{ job_id = $jobId; offset = 0; err_offset = 0 } 34
+            if ($state -match "got=abc") { break }
+        }
+        Assert ($state -match "got=abc") "input without a trailing newline did not reach the child: $state"
+    }
+    Check "job_query keeps stderr independent of stdout" {
+        $start = Call "job_start" @{ command = 'Write-Output "o"; [Console]::Error.WriteLine("e"); Start-Sleep -Milliseconds 300' } 35
+        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 300
+            $state = Call "job_query" @{ job_id = $jobId; offset = 0; err_offset = 0 } 36
+            if ($state -match '"done": true') { break }
+        }
+        Assert ($state -match '"stdout"') "no stdout section"
+        $stderrBlock = [regex]::Match($state, '"stderr":\s*\{[^}]*"data":\s*"([^"]*)"').Groups[1].Value
+        Assert ($stderrBlock -match "e") "stderr was lost when stdout was longer: $state"
+    }
+    Check "dangling symlink cannot be used to write outside the workspace" {
+        $linkPath = Join-Path $ws "dangling"
+        $outside = Join-Path ([System.IO.Path]::GetTempPath()) ("wb-out-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+        if ($IsWindows) {
+            cmd /c mklink /D "$linkPath" "$outside" 2>$null | Out-Null
+        } else {
+            New-Item -ItemType SymbolicLink -Path $linkPath -Target $outside -ErrorAction SilentlyContinue | Out-Null
+        }
+        if (-not (Test-Path $linkPath)) { throw "could not create a test symlink" }
+        $r = Rpc "tools/call" @{ name = "apply_patch"; arguments = @{ edits = @(@{ path = "dangling/pwn.txt"; new_text = "x"; create = $true }) } } 37
+        $text = $r.result.content[0].text
+        Assert ($text -match '"error"') "dangling symlink was followed: $text"
+        Remove-Item $linkPath -Force -Recurse -ErrorAction SilentlyContinue
+    }
+    Check "console rejects cross-site POST" {
+        $code = 0
+        try {
+            Invoke-RestMethod -Uri "$base/ui/api/tunnel/disable" -Method Post -Headers @{ "Sec-Fetch-Site" = "cross-site" } -TimeoutSec 10 -NoProxy | Out-Null
+        } catch {
+            $code = [int]$_.Exception.Response.StatusCode
+        }
+        Assert ($code -eq 403) "expected 403 for a cross-site console POST, got $code"
+    }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue
         Assert ($log -match '"tool":"shell_exec"') "shell_exec not audited"

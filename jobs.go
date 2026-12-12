@@ -121,7 +121,9 @@ type job struct {
 	OutPath   string    `json:"out_path"`
 	ErrPath   string    `json:"err_path"`
 
-	pid       int
+	pid int
+	// jobObj is read by the cancel path and by the watcher goroutine, so it is
+	// only touched while holding mu.
 	jobObj    uintptr
 	mu        sync.Mutex
 	stdin     io.WriteCloser
@@ -281,8 +283,11 @@ func (m *jobManager) startCmd(s *server, path string, args []string, command, sh
 	}
 	j.pid = cmd.Process.Pid
 	if jobObj, jobErr := newJobObject(); jobErr == nil && jobObj != 0 {
-		j.jobObj = jobObj
+		// Assign before publishing the handle so cancel cannot race the bind.
 		_ = assignToJob(jobObj, j.pid)
+		j.mu.Lock()
+		j.jobObj = jobObj
+		j.mu.Unlock()
 	}
 
 	m.mu.Lock()
@@ -429,7 +434,7 @@ func readTail(path string, budget int) (string, bool, int64) {
 	if _, err := f.ReadAt(buf, offset); err != nil {
 		return "", false, size
 	}
-	return "... (earlier output omitted)\n" + string(buf), true, size
+	return "... (earlier output omitted)\n" + decodeOutput(buf), true, size
 }
 
 // readFrom returns output starting at offset, capped at budget bytes. The
@@ -578,8 +583,10 @@ func handleJobStart(ctx context.Context, s *server, args json.RawMessage) (toolO
 		if err != nil {
 			return toolOutput{}, errf("invalid_profile", "profile %q: %v", profileName, err)
 		}
-		// The guard sees the joined command string only; execution is argv.
-		if err := s.checkCommandAllowedInCwd(strings.Join(argv, " "), a.Cwd); err != nil {
+		// Only the argv template is inspected, never the prompt: the prompt is
+		// natural language and routinely contains words like "rm" or "C:\path",
+		// which are not commands here. Execution is argv with no shell involved.
+		if err := s.checkCommandAllowedInCwd(strings.Join(prof.Command, " "), a.Cwd); err != nil {
 			return toolOutput{}, err
 		}
 		j, err = s.jobs.startArgv(s, argv, a.Cwd, time.Duration(a.TimeoutMS)*time.Millisecond, a.Interactive, profileName)
@@ -603,113 +610,14 @@ func handleJobStart(ctx context.Context, s *server, args json.RawMessage) (toolO
 	return toolOutput{Text: "job started; poll with job_query\n" + string(meta)}, nil
 }
 
-func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
-	var a struct {
-		JobID    string `json:"job_id"`
-		MaxBytes int    `json:"max_bytes"`
-		Offset   *int64 `json:"offset"`
-		WaitMS   int    `json:"wait_ms"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
-	}
-	if a.MaxBytes <= 0 || a.MaxBytes > 65536 {
-		a.MaxBytes = 16384
-	}
-	if a.WaitMS < 0 || a.WaitMS > 30000 {
-		a.WaitMS = 0
-	}
-	if strings.TrimSpace(a.JobID) == "" {
-		jobs := s.jobs.list()
-		var rows []map[string]any
-		for _, j := range jobs {
-			rows = append(rows, j.snapshot())
-		}
-		b, _ := json.MarshalIndent(rows, "", "  ")
-		if len(rows) == 0 {
-			return toolOutput{Text: "(no jobs)"}, nil
-		}
-		return toolOutput{Text: string(b)}, nil
-	}
-	j, ok := s.jobs.get(a.JobID)
-	if !ok {
-		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
-	}
-
-	// Long-poll: wait for completion or new output, up to wait_ms, so the
-	// model does not have to spin. Output growth is checked by polling the
-	// out file size every 100ms; completion is checked via the done channel.
-	if a.WaitMS > 0 {
-		deadline := time.Now().Add(time.Duration(a.WaitMS) * time.Millisecond)
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		// Seed with the current size so the first tick does not fire
-		// immediately; we only return early on NEW output.
-		var lastSize int64
-		if info, err := os.Stat(j.OutPath); err == nil {
-			lastSize = info.Size()
-		}
-		for {
-			select {
-			case <-j.done:
-				goto polled
-			case <-ticker.C:
-				if info, err := os.Stat(j.OutPath); err == nil && info.Size() != lastSize {
-					goto polled
-				}
-				if time.Now().After(deadline) {
-					goto polled
-				}
-			}
-		}
-	}
-polled:
-
-	if a.Offset == nil {
-		return jobResult(j, a.MaxBytes), nil
-	}
-
-	stdout, nextOut, totalOut, moreOut := readFrom(j.OutPath, *a.Offset, a.MaxBytes)
-	stderr, nextErr, totalErr, moreErr := readFrom(j.ErrPath, *a.Offset, a.MaxBytes/2)
-
-	j.mu.Lock()
-	status := j.Status
-	exitCode := j.ExitCode
-	ended := !j.EndedAt.IsZero()
-	durationMS := j.EndedAt.Sub(j.StartedAt).Milliseconds()
-	j.mu.Unlock()
-
-	payload := map[string]any{
-		"job_id": j.ID,
-		"status": status,
-		"done":   ended,
-		"stdout": map[string]any{
-			"data":        stripAnsi(stdout),
-			"next_offset": nextOut,
-			"total_bytes": totalOut,
-			"has_more":    moreOut,
-		},
-		"stderr": map[string]any{
-			"data":        stripAnsi(stderr),
-			"next_offset": nextErr,
-			"total_bytes": totalErr,
-			"has_more":    moreErr,
-		},
-	}
-	if ended {
-		payload["exit_code"] = exitCode
-		payload["duration_ms"] = durationMS
-	}
-
-	b, _ := json.MarshalIndent(payload, "", "  ")
-	return toolOutput{Text: string(b)}, nil
-}
-
 func handleJobSendInput(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {
-		JobID         string `json:"job_id"`
-		Input         string `json:"input"`
-		AppendNewline bool   `json:"append_newline"`
+		JobID string `json:"job_id"`
+		Input string `json:"input"`
+		// Pointer so an omitted field keeps the documented default of true.
+		// With a plain bool, omitting it would send input without a newline and
+		// leave an interactive CLI waiting forever.
+		AppendNewline *bool `json:"append_newline"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
@@ -719,15 +627,19 @@ func handleJobSendInput(ctx context.Context, s *server, args json.RawMessage) (t
 		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
 	}
 	text := a.Input
-	if a.AppendNewline {
+	appendNewline := true
+	if a.AppendNewline != nil {
+		appendNewline = *a.AppendNewline
+	}
+	if appendNewline {
 		text += "\n"
 	}
 	j.mu.Lock()
 	stdin := j.stdin
-	running := j.Status == "running"
+	status := j.Status
 	j.mu.Unlock()
-	if !running {
-		return toolOutput{}, errf("job_finished", "job %s already finished (%s)", j.ID, j.Status)
+	if status != "running" {
+		return toolOutput{}, errf("job_finished", "job %s already finished (%s)", j.ID, status)
 	}
 	if stdin == nil {
 		return toolOutput{}, errf("no_stdin", "job %s has no stdin pipe", j.ID)
@@ -750,10 +662,10 @@ func handleJobCancel(ctx context.Context, s *server, args json.RawMessage) (tool
 		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
 	}
 	j.mu.Lock()
-	running := j.Status == "running"
+	status := j.Status
 	j.mu.Unlock()
-	if !running {
-		return toolOutput{Text: "job already finished: " + j.Status}, nil
+	if status != "running" {
+		return toolOutput{Text: "job already finished: " + status}, nil
 	}
 	j.cancel()
 	killProcessTree(j)
