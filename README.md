@@ -151,6 +151,21 @@ model can discover the names.
 guidance. The shipped `profiles.json` is an example; it points at a local model router
 and will not work unmodified.
 
+## Tray icon
+
+Start with `--tray` to get a notification-area icon (no cgo, no extra runtime):
+
+| Action | Result |
+|---|---|
+| Double-click, or menu → Open console… | opens `http://127.0.0.1:8787/ui` in the default browser |
+| Right-click → Public access: off/ON | toggles the tunnel without touching the shell |
+| Right-click → Stop all running jobs | kills every running job's process tree |
+| Right-click → Quit | removes the icon and exits |
+
+The tooltip shows the tool count, the configured shell and whether the endpoint is
+published. Stopping the tunnel is a separate menu item from stopping jobs on purpose:
+cutting the relay would also lock you out of the console.
+
 ## Verify without an AI client
 
 ```powershell

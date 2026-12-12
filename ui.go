@@ -400,20 +400,28 @@ var uiTemplate = template.Must(template.New("ui").Parse(`<!doctype html>
 <meta charset="utf-8">
 <title>{{.name}} console</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 24px; max-width: 1100px; }
+  /* Explicit colours: the in-app browser can render a dark canvas while the
+     default text colour stays black, which makes the page look empty. */
+  :root { color-scheme: light dark; --fg: #1b1b1b; --bg: #ffffff; --line: rgba(0,0,0,.14); }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #e8e8e8; --bg: #17181a; --line: rgba(255,255,255,.16); }
+  }
+  html, body { background: var(--bg); color: var(--fg); }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; margin: 0 auto; padding: 24px; max-width: 1100px; }
+  input, button, select { color: inherit; }
+  input { background: transparent; border: 1px solid var(--line); }
   h1 { font-size: 18px; margin: 0 0 4px; }
   .muted { opacity: .65; }
   section { margin-top: 24px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; opacity: .6; margin: 0 0 8px; }
   table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid rgba(128,128,128,.25); vertical-align: top; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-weight: 600; font-size: 12px; opacity: .7; }
   code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid currentColor; }
-  .ok { color: #15803d; } .warn { color: #b45309; } .bad { color: #b91c1c; }
+  .ok { color: #1a8f4c; } .warn { color: #c2740b; } .bad { color: #c53030; }
   .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-  button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid rgba(128,128,128,.5); background: transparent; cursor: pointer; }
+  button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--line); background: transparent; cursor: pointer; }
   button:disabled { opacity: .45; cursor: default; }
   #msg { min-height: 20px; font-size: 12px; }
   .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; }

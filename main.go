@@ -50,6 +50,7 @@ type config struct {
 	heredocHint    bool
 	redactOutput   bool
 	settingsFile   string
+	tray           bool
 	localPort      int
 	shell          string
 	profilesPath   string
@@ -100,6 +101,7 @@ func main() {
 	flag.BoolVar(&cfg.heredocHint, "heredoc-hint", true, "tell the model to write files instead of using heredocs")
 	flag.BoolVar(&cfg.redactOutput, "redact-output", true, "mask credential-shaped strings in tool results before they leave the machine")
 	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
+	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit)")
 	flag.Parse()
 
 	if maxBodyMB < 1 {
@@ -231,14 +233,24 @@ func main() {
 
 	go func() {
 		<-ctx.Done()
+		stopTray()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 
+	consoleURL := fmt.Sprintf("http://%s/ui", cfg.listen)
+	if cfg.tray {
+		go runTray(s, consoleURL)
+	}
+
 	fmt.Fprintf(os.Stderr, "[%s] version=%s roots=%v\n", serverName, serverVersion, cfg.roots)
 	fmt.Fprintf(os.Stderr, "[%s] mcp endpoint: http://%s/mcp/<key>\n", serverName, cfg.listen)
 	fmt.Fprintf(os.Stderr, "[%s] health:       http://%s/health (loopback only)\n", serverName, cfg.listen)
+	fmt.Fprintf(os.Stderr, "[%s] console:      %s (loopback only)\n", serverName, consoleURL)
+	if cfg.tray {
+		fmt.Fprintf(os.Stderr, "[%s] tray:         enabled\n", serverName)
+	}
 	fmt.Fprintf(os.Stderr, "[%s] key file:     %s\n", serverName, cfg.keyFile)
 
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
