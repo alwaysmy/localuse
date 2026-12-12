@@ -151,6 +151,22 @@ model can discover the names.
 guidance. The shipped `profiles.json` is an example; it points at a local model router
 and will not work unmodified.
 
+## Console
+
+`/ui` (loopback only) is the operator console:
+
+- **Status bar** — running dot, uptime, tool count, shell, a single **Public: on/off**
+  switch for the tunnel, and **Copy MCP URL** (local or public, whichever exists).
+- **Server / Public access** side by side, then **Workspaces** (add/remove live),
+  **Behaviour** (heredoc hint, outbound redaction), **Tools**, **Jobs**.
+- **Tools** are split: the configurable write/execute tools first, each with an
+  **Allow card** switch; the read-only tools sit in a collapsed section because they
+  never ask for confirmation.
+- Buttons carry intent: primary blue for Add/Enable, red-tinted for Remove/Cancel/Stop
+  all, neutral for refresh. Switches, not checkboxes, for every boolean.
+- Light and dark palettes are both defined via CSS custom properties and follow
+  `prefers-color-scheme`.
+
 ## Tray icon
 
 Start with `--tray` to get a notification-area icon (no cgo, no extra runtime):

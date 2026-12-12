@@ -215,9 +215,9 @@ func main() {
 	if provider, perr := NewTunnelProvider(cfg.tunnelKind, listenPort(cfg.listen)); perr != nil {
 		log.Fatalf("tunnel: %v", perr)
 	} else if provider != nil {
-		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion}
+		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion, listenAddr: cfg.listen}
 	} else {
-		s.ui = &localUI{server: s, version: serverVersion}
+		s.ui = &localUI{server: s, version: serverVersion, listenAddr: cfg.listen}
 	}
 
 	handler := s.routes()
