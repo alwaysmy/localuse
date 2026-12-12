@@ -627,3 +627,239 @@ func TestFindFilesIsHiddenWithoutEverything(t *testing.T) {
 		}
 	}
 }
+
+// ---- workspaces ----
+
+func TestWorkspaceStoreSeedsFromRoots(t *testing.T) {
+	a := t.TempDir()
+	b := t.TempDir()
+	st := newWorkspaceStore([]string{a, b})
+	if len(st.paths()) != 2 {
+		t.Fatalf("expected 2 workspaces, got %v", st.paths())
+	}
+	if st.defaultPath() != a {
+		t.Fatalf("default should be the first entry, got %q", st.defaultPath())
+	}
+}
+
+func TestWorkspaceStoreAddRemoveAndPersist(t *testing.T) {
+	dir := t.TempDir()
+	a := t.TempDir()
+	b := t.TempDir()
+	file := filepath.Join(dir, "workspaces.json")
+
+	st, err := loadWorkspaces(file, []string{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.add("proj-b", b); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if _, err := st.add("dup", b); err == nil {
+		t.Fatal("adding the same path twice should fail")
+	}
+
+	// Reload from disk: the addition must survive.
+	reloaded, err := loadWorkspaces(file, []string{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.paths()) != 2 {
+		t.Fatalf("persisted list = %v", reloaded.paths())
+	}
+	if _, ok := reloaded.lookup("proj-b"); !ok {
+		t.Fatal("name lookup failed after reload")
+	}
+	if err := reloaded.remove("proj-b"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if len(reloaded.paths()) != 1 {
+		t.Fatalf("after remove = %v", reloaded.paths())
+	}
+	if err := reloaded.remove("only-one"); err == nil {
+		t.Fatal("removing the last workspace must fail")
+	}
+}
+
+func TestWorkspaceLookupAcceptsNameOrPath(t *testing.T) {
+	a := t.TempDir()
+	st := newWorkspaceStore([]string{a})
+	if _, ok := st.lookup("anything-else"); ok {
+		t.Fatal("unknown name should not resolve")
+	}
+	if p, ok := st.lookup(a); !ok || filepath.Clean(p) != filepath.Clean(a) {
+		t.Fatalf("absolute path should resolve: %q %v", p, ok)
+	}
+}
+
+func TestToolsUseSelectedWorkspace(t *testing.T) {
+	a := t.TempDir()
+	b := t.TempDir()
+	if err := os.WriteFile(filepath.Join(a, "in-a.txt"), []byte("aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b, "in-b.txt"), []byte("bbb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestServer(t)
+	s.workspaces = newWorkspaceStore([]string{a, b})
+	s.roots = nil
+	// t.TempDir() basenames are numeric, so ask the store what it named them.
+	entries := s.workspaces.list()
+	wsB := ""
+	for _, e := range entries {
+		if filepath.Clean(e.Path) == filepath.Clean(b) {
+			wsB = e.Name
+		}
+	}
+	if wsB == "" {
+		t.Fatalf("workspace b not registered: %v", entries)
+	}
+
+	args, _ := json.Marshal(map[string]any{"workspace": wsB, "files": []map[string]any{{"path": "in-b.txt"}}})
+	out, err := handleReadFiles(context.Background(), s, args)
+	if err != nil {
+		t.Fatalf("read_files with workspace=b: %v", err)
+	}
+	if !strings.Contains(out.Text, "bbb") {
+		t.Fatalf("wrong workspace read: %q", out.Text)
+	}
+
+	// The same relative path must not leak into workspace a.
+	args, _ = json.Marshal(map[string]any{"workspace": wsB, "files": []map[string]any{{"path": "in-a.txt"}}})
+	if _, err := handleReadFiles(context.Background(), s, args); err == nil {
+		t.Fatal("a file from another workspace should not resolve")
+	}
+}
+
+func TestPatchAndRollbackAcrossWorkspaces(t *testing.T) {
+	a := t.TempDir()
+	b := t.TempDir()
+	s := newTestServer(t)
+	s.workspaces = newWorkspaceStore([]string{a, b})
+	s.roots = nil
+
+	var patchWS string
+	for _, e := range s.workspaces.list() {
+		if filepath.Clean(e.Path) == filepath.Clean(b) {
+			patchWS = e.Name
+		}
+	}
+	if patchWS == "" {
+		t.Fatal("workspace b not registered")
+	}
+
+	args, _ := json.Marshal(map[string]any{
+		"workspace": patchWS,
+		"edits":     []map[string]any{{"path": "new.txt", "new_text": "hello\n", "create": true}},
+	})
+	if _, err := handleApplyPatch(context.Background(), s, args); err != nil {
+		t.Fatalf("patch in workspace b: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(b, "new.txt")); err != nil {
+		t.Fatal("file was not created in workspace b")
+	}
+	if _, err := os.Stat(filepath.Join(a, "new.txt")); !os.IsNotExist(err) {
+		t.Fatal("file leaked into workspace a")
+	}
+
+	// rollback must find the snapshot even though it lives in b's .mcp-trash
+	if _, err := handleRollback(context.Background(), s, json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(b, "new.txt")); !os.IsNotExist(err) {
+		t.Fatal("rollback did not remove the created file")
+	}
+}
+
+// ---- settings ----
+
+func TestAnnotationsHonourApprovalToggle(t *testing.T) {
+	s := newTestServer(t)
+	tool := &toolSpec{Name: "x", Destructive: true, OpenWorld: true}
+
+	s.settings = newRuntimeSettings(true, true)
+	if got := tool.Annotations(s); got["destructiveHint"] != true {
+		t.Fatalf("cards on: destructiveHint = %v", got["destructiveHint"])
+	}
+	s.settings = newRuntimeSettings(false, true)
+	got := tool.Annotations(s)
+	if got["destructiveHint"] != false || got["openWorldHint"] != false {
+		t.Fatalf("cards off should clear destructive/openWorld, got %v", got)
+	}
+	if got["readOnlyHint"] != false {
+		t.Fatal("readOnlyHint must not change")
+	}
+}
+
+func TestInstructionsToggleHeredocHint(t *testing.T) {
+	s := newTestServer(t)
+	s.settings = newRuntimeSettings(false, true)
+	withHint := s.instructions()
+	s.settings = newRuntimeSettings(false, false)
+	withoutHint := s.instructions()
+	if !strings.Contains(withHint, "here-string") {
+		t.Fatal("hint on: expected a here-string note")
+	}
+	if strings.Contains(withoutHint, "here-string") {
+		t.Fatal("hint off: here-string note should be gone")
+	}
+	if !strings.Contains(withoutHint, "Read before write") {
+		t.Fatal("base instructions must survive")
+	}
+}
+
+// ---- images ----
+
+func TestReadImageReturnsImageBlock(t *testing.T) {
+	s := newTestServer(t)
+	s.settings = newRuntimeSettings(false, true)
+	// 1x1 PNG.
+	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89}
+	if err := os.WriteFile(filepath.Join(s.roots[0], "dot.png"), png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]any{"path": "dot.png"})
+	out, err := handleReadImage(context.Background(), s, args)
+	if err != nil {
+		t.Fatalf("read_image: %v", err)
+	}
+	if len(out.Images) != 1 || out.Images[0].MimeType != "image/png" {
+		t.Fatalf("expected one PNG image block, got %+v", out.Images)
+	}
+	if out.Text == "" {
+		t.Fatal("a text fallback is required for clients that drop images")
+	}
+}
+
+func TestReadImageRejectsNonImage(t *testing.T) {
+	s := newTestServer(t)
+	if err := os.WriteFile(filepath.Join(s.roots[0], "notes.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]any{"path": "notes.txt"})
+	if _, err := handleReadImage(context.Background(), s, args); err == nil {
+		t.Fatal("a text file must not be returned as an image")
+	}
+	// SVG is rejected on purpose: it can carry script.
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+	if err := os.WriteFile(filepath.Join(s.roots[0], "x.svg"), svg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ = json.Marshal(map[string]any{"path": "x.svg"})
+	if _, err := handleReadImage(context.Background(), s, args); err == nil {
+		t.Fatal("SVG must be rejected")
+	}
+}
+
+func TestReadImageRejectsPathOutsideWorkspace(t *testing.T) {
+	s := newTestServer(t)
+	args, _ := json.Marshal(map[string]any{"path": `C:\Windows\win.ini`})
+	if _, err := handleReadImage(context.Background(), s, args); err == nil {
+		t.Fatal("path outside the workspace must be rejected")
+	}
+}

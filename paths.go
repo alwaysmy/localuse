@@ -23,11 +23,18 @@ func errf(code, format string, args ...any) *toolError {
 	return &toolError{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// resolvePath canonicalises p and verifies it stays inside one of the allowed
-// roots. The deepest existing ancestor is resolved through symlinks, then the
-// remaining (not yet existing) components are appended, so a symlinked parent
-// cannot be used to escape the root when creating a new file.
+// resolvePath is resolvePathAt against the default workspace, kept for tests and
+// for call sites that have no workspace argument of their own.
 func (s *server) resolvePath(p string) (string, error) {
+	return s.resolvePathAt(s.defaultRoot(), p)
+}
+
+// resolvePathAt canonicalises p relative to base and verifies the result stays
+// inside one of the configured workspaces. The deepest existing ancestor is
+// resolved through symlinks, then the remaining (not yet existing) components
+// are appended, so a symlinked parent cannot be used to escape when creating a
+// new file.
+func (s *server) resolvePathAt(base, p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errf("invalid_path", "path must not be empty")
 	}
@@ -36,7 +43,10 @@ func (s *server) resolvePath(p string) (string, error) {
 	}
 	abs := p
 	if !filepath.IsAbs(abs) {
-		abs = filepath.Join(s.roots[0], abs)
+		if strings.TrimSpace(base) == "" {
+			base = s.defaultRoot()
+		}
+		abs = filepath.Join(base, abs)
 	}
 	abs = filepath.Clean(abs)
 
@@ -72,12 +82,13 @@ func (s *server) resolvePath(p string) (string, error) {
 	}
 	real = filepath.Clean(real)
 
-	for _, root := range s.roots {
+	roots := s.currentRoots()
+	for _, root := range roots {
 		if hasPathPrefix(real, root) {
 			return real, nil
 		}
 	}
-	return "", errf("path_outside_root", "path %q is outside the allowed roots %v", p, s.roots)
+	return "", errf("path_outside_root", "path %q is outside the allowed workspaces %v", p, roots)
 }
 
 // rejectSpecialPath refuses path syntaxes that bypass normal lexical checks:
@@ -123,7 +134,7 @@ func hasPathPrefix(p, root string) bool {
 }
 
 func (s *server) relative(p string) string {
-	for _, root := range s.roots {
+	for _, root := range s.currentRoots() {
 		if rel, err := filepath.Rel(root, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return filepath.ToSlash(rel)
 		}
@@ -142,8 +153,11 @@ func protectedPaths(s *server) []string {
 	if s.jobs != nil {
 		candidates = append(candidates, filepath.Clean(s.jobs.dir))
 	}
-	for _, root := range s.roots {
+	for _, root := range s.currentRoots() {
 		candidates = append(candidates, filepath.Join(root, ".git"))
+	}
+	if s.workspaces != nil && s.workspaces.file != "" {
+		candidates = append(candidates, filepath.Clean(s.workspaces.file))
 	}
 
 	var out []string
@@ -155,7 +169,7 @@ func protectedPaths(s *server) []string {
 		// Never protect an allowed root itself: that would make the whole
 		// workspace unusable when the key file sits next to it.
 		skip := false
-		for _, root := range s.roots {
+		for _, root := range s.currentRoots() {
 			if hasPathPrefix(c, root) && filepath.Clean(c) == filepath.Clean(root) {
 				skip = true
 			}

@@ -22,7 +22,8 @@ type patchOp struct {
 
 func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {
-		Edits []patchOp `json:"edits"`
+		Workspace string    `json:"workspace"`
+		Edits     []patchOp `json:"edits"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
@@ -37,6 +38,11 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 	// Serialising patches keeps the "read bytes -> verify -> write" sequence
 	// atomic against other patches. Tool calls may arrive concurrently (Gemini
 	// Task mode can fan out), so this is not optional.
+	base, baseErr := s.baseRoot(a.Workspace)
+	if baseErr != nil {
+		return toolOutput{}, baseErr
+	}
+
 	s.patchMu.Lock()
 	defer s.patchMu.Unlock()
 
@@ -54,7 +60,7 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 	seen := map[string]bool{}
 
 	for _, op := range a.Edits {
-		abs, err := s.resolvePath(op.Path)
+		abs, err := s.resolvePathAt(base, op.Path)
 		if err != nil {
 			return toolOutput{}, err
 		}

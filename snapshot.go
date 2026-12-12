@@ -22,25 +22,47 @@ type snapshotEntry struct {
 }
 
 type snapshotManifest struct {
+	// TrashDir is where this snapshot was read from; not persisted.
+	TrashDir  string          `json:"-"`
 	ID        string          `json:"id"`
 	CreatedAt string          `json:"created_at"`
 	Tool      string          `json:"tool"`
 	Entries   []snapshotEntry `json:"entries"`
 }
 
+// trashDir is the snapshot store for one workspace. Snapshots live next to the
+// files they protect so a rollback never has to cross workspaces.
 func (s *server) trashDir() string {
-	return filepath.Join(s.roots[0], ".mcp-trash")
+	return s.trashDirFor(s.defaultRoot())
+}
+
+func (s *server) trashDirFor(root string) string {
+	if strings.TrimSpace(root) == "" {
+		root = s.defaultRoot()
+	}
+	return filepath.Join(root, ".mcp-trash")
 }
 
 // createSnapshot copies the current bytes of every affected path into
 // .mcp-trash/<id>/ so the change can be reversed later.
 func (s *server) createSnapshot(tool string, paths []string) (*snapshotManifest, error) {
 	id := fmt.Sprintf("%s-%s", time.Now().Format("20060102-150405"), randomHex(4))
-	dir := filepath.Join(s.trashDir(), id)
+	// Snapshots live beside the files they protect: use the workspace that owns
+	// the first edited path, not whatever the default happens to be.
+	root := s.defaultRoot()
+	if len(paths) > 0 {
+		for _, candidate := range s.currentRoots() {
+			if hasPathPrefix(paths[0], candidate) {
+				root = candidate
+				break
+			}
+		}
+	}
+	dir := filepath.Join(s.trashDirFor(root), id)
 	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o700); err != nil {
 		return nil, err
 	}
-	m := &snapshotManifest{ID: id, CreatedAt: time.Now().Format(time.RFC3339), Tool: tool}
+	m := &snapshotManifest{TrashDir: s.trashDirFor(root), ID: id, CreatedAt: time.Now().Format(time.RFC3339), Tool: tool}
 
 	seen := map[string]bool{}
 	for _, p := range paths {
@@ -81,24 +103,40 @@ func (s *server) createSnapshot(tool string, paths []string) (*snapshotManifest,
 	return m, nil
 }
 
+// latestSnapshot finds the newest snapshot across every workspace.
 func (s *server) latestSnapshot() (*snapshotManifest, error) {
-	entries, err := os.ReadDir(s.trashDir())
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for _, e := range entries {
-		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-			ids = append(ids, e.Name())
+	var best *snapshotManifest
+	for _, root := range s.currentRoots() {
+		dir := s.trashDirFor(root)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		var ids []string
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				ids = append(ids, e.Name())
+			}
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		sort.Strings(ids)
+		m, loadErr := s.loadSnapshotFrom(dir, ids[len(ids)-1])
+		if loadErr != nil {
+			continue
+		}
+		if best == nil || m.CreatedAt > best.CreatedAt {
+			best = m
 		}
 	}
-	if len(ids) == 0 {
+	if best == nil {
 		return nil, errors.New("no snapshots available")
 	}
-	sort.Strings(ids)
-	return s.loadSnapshot(ids[len(ids)-1])
+	return best, nil
 }
 
+// loadSnapshot looks an id up in every workspace's trash directory.
 func (s *server) loadSnapshot(id string) (*snapshotManifest, error) {
 	if id == "" {
 		return nil, errors.New("snapshot id is required")
@@ -106,7 +144,16 @@ func (s *server) loadSnapshot(id string) (*snapshotManifest, error) {
 	if strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
 		return nil, errors.New("invalid snapshot id")
 	}
-	raw, err := os.ReadFile(filepath.Join(s.trashDir(), id, "manifest.json"))
+	for _, root := range s.currentRoots() {
+		if m, err := s.loadSnapshotFrom(s.trashDirFor(root), id); err == nil {
+			return m, nil
+		}
+	}
+	return nil, fmt.Errorf("snapshot %q not found in any workspace", id)
+}
+
+func (s *server) loadSnapshotFrom(trashDir, id string) (*snapshotManifest, error) {
+	raw, err := os.ReadFile(filepath.Join(trashDir, id, "manifest.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -114,13 +161,18 @@ func (s *server) loadSnapshot(id string) (*snapshotManifest, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
+	m.TrashDir = trashDir
 	return &m, nil
 }
 
 // restoreSnapshot writes every entry back to its pre-patch state. Files that
 // did not exist before the patch are removed.
 func (s *server) restoreSnapshot(m *snapshotManifest) (restored, removed []string, err error) {
-	dir := filepath.Join(s.trashDir(), m.ID)
+	trash := m.TrashDir
+	if trash == "" {
+		trash = s.trashDir()
+	}
+	dir := filepath.Join(trash, m.ID)
 	for _, e := range m.Entries {
 		if e.Existed {
 			raw, readErr := os.ReadFile(filepath.Join(dir, e.BackupRel))

@@ -26,11 +26,12 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
 - **One shell, chosen by the operator.** `-shell pwsh|bash`. The model never picks a
   shell; the tool description it reads is generated for the configured one. PowerShell
   5.1 and `cmd.exe` are deliberately unsupported.
-- **No approval prompt by default.** Writes and commands run automatically. Confirmation,
-  when it happens, is the client's own UI (Gemini shows Allow/Deny based on the tool
-  annotations). The one guardrail is a delete hook.
+- **No approval prompt by default.** `-approval-cards=false` reports every tool as
+  non-destructive, which is what suppresses the client's Allow/Deny card. Flip it from
+  `/ui` if you want the cards back; the server-side guards (deny list, delete hook,
+  path sandbox) are identical either way.
 
-## Tools (13, or 12 without Everything)
+## Tools (14, or 13 without Everything)
 
 | Tool | Hints | Purpose |
 |---|---|---|
@@ -40,6 +41,7 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
 | `git_diff` | read-only | working tree / staged / base ref |
 | `list_models` | read-only | configured model profiles with capability descriptions |
 | `find_files` | read-only | whole-machine filename search via the local Everything index (only when `-everything-url` resolves) |
+| `read_image` | read-only | PNG/JPEG/GIF/WebP inside a workspace returned as an MCP image block |
 | `apply_patch` | destructive | atomic multi-file edit, CAS via `expected_sha256`, create/append |
 | `rollback` | destructive | restore the latest (or named) snapshot |
 | `shell_exec` | destructive, open-world | run a command, wait briefly, hand back a `job_id` if still running |
@@ -89,6 +91,24 @@ Cloudflare Named Tunnel provider can be added without touching the MCP layer.
 
 Register it in Gemini at `gemini.google.com/devmode` (or Settings → Connected Apps),
 transport **Streamable HTTP**, then mention `@<app name>` once per new chat.
+
+## Workspaces
+
+Every file tool takes an optional `workspace` argument naming one of the configured
+directories (`workspaces.json`, created from `--root` on first run). Relative paths
+resolve against it; absolute paths must still land inside one of them.
+
+```json
+[
+  { "name": "web2local", "path": "D:\AI\Gemini_plusplus_mcp" },
+  { "name": "usb3", "path": "D:\MyProjects\USB3_FPGA_MGT" }
+]
+```
+
+Add or remove entries live from `/ui` — there is **no global "current workspace"**
+switch, because two concurrent chats would silently redirect each other. With more
+than one workspace configured, `workspace_info` with no argument lists them so the
+model can discover the names.
 
 ## Model profiles
 

@@ -178,7 +178,7 @@ func (m *jobManager) startArgv(s *server, argv []string, cwd string, timeout tim
 
 func (m *jobManager) startCmd(s *server, path string, args []string, command, shellLabel, cwd string, timeout time.Duration, interactive bool) (*job, error) {
 	if cwd == "" {
-		cwd = s.roots[0]
+		cwd = s.defaultRoot()
 	}
 	absCwd, err := s.resolvePath(cwd)
 	if err != nil {

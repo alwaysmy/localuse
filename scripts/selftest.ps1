@@ -55,9 +55,13 @@ function Assert($cond, [string]$msg) { if (-not [bool]$cond) { throw $msg } }
 
 $proc = $null
 try {
+    # Every persisted file goes under $runtime so a selftest run cannot touch
+    # the operator's real workspaces.json / secret.key.
     $argList = @("--listen", "127.0.0.1:$Port", "--root", $ws,
                  "--key-file", (Join-Path $runtime "secret.key"),
-                 "--audit", (Join-Path $runtime "audit.jsonl"))
+                 "--audit", (Join-Path $runtime "audit.jsonl"),
+                 "--workspaces", (Join-Path $runtime "workspaces.json"),
+                 "--profiles", (Join-Path $runtime "profiles.json"))
     $proc = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $projectDir `
         -RedirectStandardOutput (Join-Path $runtime "server.out") `
         -RedirectStandardError (Join-Path $runtime "server.err") `
@@ -303,7 +307,8 @@ try {
         $proc2 = Start-Process -FilePath $exe -ArgumentList @("--listen", "127.0.0.1:$deadPort",
             "--root", $ws, "--everything-url", "http://127.0.0.1:1",
             "--key-file", (Join-Path $runtime "secret2.key"),
-            "--audit", (Join-Path $runtime "audit2.jsonl")) -WorkingDirectory $projectDir `
+            "--audit", (Join-Path $runtime "audit2.jsonl"),
+            "--workspaces", (Join-Path $runtime "workspaces2.json")) -WorkingDirectory $projectDir `
             -WindowStyle Hidden -PassThru
         try {
             Start-Sleep -Milliseconds 1200
@@ -319,6 +324,65 @@ try {
         } finally {
             if ($proc2 -and -not $proc2.HasExited) { $proc2 | Stop-Process -Force }
         }
+    }
+    Check "approval cards default to off" {
+        $tools = (Rpc "tools/list" $null 60).result.tools
+        foreach ($t in $tools) {
+            Assert ($t.annotations.destructiveHint -eq $false) "$($t.name) still reports destructiveHint when cards are off"
+        }
+        $h = Invoke-RestMethod -Uri "$base/health" -TimeoutSec 5 -NoProxy
+        Assert ($h.approval_cards -eq $false) "health should report approval_cards=false"
+    }
+    Check "heredoc hint is present and can be switched off" {
+        $init = Rpc "initialize" @{ protocolVersion = "2025-11-25"; capabilities = @{}; clientInfo = @{ name = "selftest"; version = "1" } } 61
+        Assert ($init.result.instructions -match "here-string") "heredoc hint missing from instructions"
+
+        $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"heredoc_hint":false}')) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
+        $init2 = Rpc "initialize" @{ protocolVersion = "2025-11-25"; capabilities = @{}; clientInfo = @{ name = "selftest"; version = "1" } } 62
+        Assert ($init2.result.instructions -notmatch "here-string") "heredoc hint survived being switched off"
+        $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"heredoc_hint":true}')) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
+    }
+    Check "second workspace can be added, read from, and removed" {
+        $wsB = Join-Path ([System.IO.Path]::GetTempPath()) ("wb-ws-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+        New-Item -ItemType Directory -Force -Path $wsB | Out-Null
+        Set-Content -Path (Join-Path $wsB "other.txt") -Value "workspace-b-content" -NoNewline
+        try {
+            $body = '{"name":"selftest-b","path":' + (ConvertTo-Json $wsB) + '}'
+            $add = Invoke-RestMethod -Uri "$base/ui/api/workspaces/add" -Method Post `
+                -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) `
+                -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
+            Assert ($add.ok -eq $true) "add failed: $($add.error)"
+
+            $t = Call "read_files" @{ workspace = "selftest-b"; files = @(@{ path = "other.txt" }) } 63
+            Assert ($t -match "workspace-b-content") "did not read from the second workspace: $t"
+
+            # The first workspace must not see it.
+            $r = Rpc "tools/call" @{ name = "read_files"; arguments = @{ workspace = "selftest-b"; files = @(@{ path = "hello.txt" }) } } 64
+            Assert ($r.result.content[0].text -match '"error"') "cross-workspace relative path leaked"
+
+            $rm = Invoke-RestMethod -Uri "$base/ui/api/workspaces/remove" -Method Post `
+                -Body ([System.Text.Encoding]::UTF8.GetBytes('{"name":"selftest-b"}')) `
+                -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
+            Assert ($rm.ok -eq $true) "remove failed: $($rm.error)"
+        } finally {
+            Remove-Item -Recurse -Force $wsB -ErrorAction SilentlyContinue
+        }
+    }
+    Check "read_image returns an image block" {
+        $png = Join-Path $ws "dot.png"
+        [System.IO.File]::WriteAllBytes($png, [byte[]]@(
+            0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,0x89))
+        $r = Rpc "tools/call" @{ name = "read_image"; arguments = @{ path = "dot.png" } } 65
+        $blocks = @($r.result.content)
+        Assert ($blocks.Count -ge 2) "expected a text plus an image block, got $($blocks.Count)"
+        Assert ($blocks[-1].type -eq "image") "no image block returned"
+        Assert ($blocks[-1].mimeType -eq "image/png") "wrong mime type: $($blocks[-1].mimeType)"
+        Assert ($blocks[-1].data.Length -gt 20) "image payload looks empty"
     }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue

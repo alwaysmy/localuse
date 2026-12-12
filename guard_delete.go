@@ -26,7 +26,7 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 
 	base := cwd
 	if base == "" {
-		base = s.roots[0]
+		base = s.defaultRoot()
 	}
 	if abs, err := s.resolvePath(base); err == nil {
 		base = abs
@@ -69,7 +69,7 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 			return errf("delete_protected",
 				"refusing to delete %q: it is a control file or .git inside the workspace", raw)
 		}
-		for _, root := range s.roots {
+		for _, root := range s.currentRoots() {
 			if filepath.Clean(abs) == filepath.Clean(root) {
 				return errf("delete_root",
 					"refusing to delete the workspace root itself (%q)", root)
@@ -77,7 +77,7 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 		}
 
 		inside := false
-		for _, root := range s.roots {
+		for _, root := range s.currentRoots() {
 			if hasPathPrefix(abs, root) {
 				inside = true
 				break
@@ -86,7 +86,7 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 		if !inside {
 			return errf("delete_outside_root",
 				"refusing to delete %q: it resolves outside the workspace %v; move the target inside the workspace, or ask the user to run this manually",
-				raw, s.roots)
+				raw, s.currentRoots())
 		}
 	}
 	return nil

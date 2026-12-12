@@ -37,17 +37,20 @@ func (m *multiFlag) String() string     { return strings.Join(*m, ";") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 type config struct {
-	roots         []string
-	listen        string
-	keyFile       string
-	auditPath     string
-	maxBody       int64
-	maxJobs       int
-	tunnelKind    string
-	everythingURL string
-	localPort     int
-	shell         string
-	profilesPath  string
+	roots          []string
+	listen         string
+	keyFile        string
+	auditPath      string
+	maxBody        int64
+	maxJobs        int
+	tunnelKind     string
+	everythingURL  string
+	workspacesFile string
+	approvalCards  bool
+	heredocHint    bool
+	localPort      int
+	shell          string
+	profilesPath   string
 }
 
 type server struct {
@@ -61,6 +64,8 @@ type server struct {
 	guard       *commandGuard
 	shell       string
 	everything  *everythingClient
+	workspaces  *workspaceStore
+	settings    *runtimeSettings
 	profiles    *profileStore
 	patchMu     sync.Mutex
 	started     time.Time
@@ -88,6 +93,9 @@ func main() {
 	flag.StringVar(&cfg.profilesPath, "profiles", "profiles.json", "path to profiles.json (missing file = feature disabled)")
 	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
 	flag.StringVar(&cfg.everythingURL, "everything-url", "http://127.0.0.1:23333", "Everything HTTP server used by find_files; empty disables the tool")
+	flag.StringVar(&cfg.workspacesFile, "workspaces", "workspaces.json", "workspace list persisted here (missing file = use -root entries)")
+	flag.BoolVar(&cfg.approvalCards, "approval-cards", false, "report destructive hints so clients show an Allow/Deny card (default off)")
+	flag.BoolVar(&cfg.heredocHint, "heredoc-hint", true, "tell the model to write files instead of using heredocs")
 	flag.Parse()
 
 	if maxBodyMB < 1 {
@@ -149,6 +157,17 @@ func main() {
 		log.Fatalf("profiles: %v", err)
 	}
 
+	workspaces, err := loadWorkspaces(cfg.workspacesFile, cfg.roots)
+	if err != nil {
+		log.Fatalf("workspaces: %v", err)
+	}
+	// Create the file on first run so console edits have somewhere to persist.
+	if _, statErr := os.Stat(cfg.workspacesFile); os.IsNotExist(statErr) {
+		if saveErr := workspaces.save(); saveErr != nil {
+			fmt.Fprintf(os.Stderr, "[%s] warning: could not persist workspaces: %v\n", serverName, saveErr)
+		}
+	}
+
 	s := &server{
 		roots:      cfg.roots,
 		key:        key,
@@ -160,6 +179,8 @@ func main() {
 		guard:      newCommandGuard(denyPatterns, !noDefaultDeny),
 		shell:      cfg.shell,
 		everything: newEverythingClient(cfg.everythingURL),
+		workspaces: workspaces,
+		settings:   newRuntimeSettings(cfg.approvalCards, cfg.heredocHint),
 		profiles:   profiles,
 		started:    time.Now(),
 	}
@@ -230,13 +251,16 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := map[string]any{
-		"status":  "ok",
-		"name":    serverName,
-		"version": serverVersion,
-		"uptime":  time.Since(s.started).Round(time.Second).String(),
-		"roots":   s.roots,
-		"tools":   len(s.tools),
-		"shell":   s.shell,
+		"status":         "ok",
+		"name":           serverName,
+		"version":        serverVersion,
+		"uptime":         time.Since(s.started).Round(time.Second).String(),
+		"roots":          s.currentRoots(),
+		"workspaces":     s.workspaceNames(),
+		"approval_cards": s.settings != nil && s.settings.cardsEnabled(),
+		"heredoc_hint":   s.settings != nil && s.settings.heredocEnabled(),
+		"tools":          len(s.tools),
+		"shell":          s.shell,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
@@ -373,8 +397,10 @@ type rpcError struct {
 }
 
 type contentItem struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 type toolResult struct {
@@ -474,7 +500,7 @@ func (s *server) dispatchCtx(parent context.Context, req rpcRequest) *rpcRespons
 				"tools": map[string]any{"listChanged": false},
 			},
 			"serverInfo":   map[string]any{"name": serverName, "version": serverVersion},
-			"instructions": serverInstructions,
+			"instructions": s.instructions(),
 		}}
 
 	case "ping":
@@ -486,9 +512,9 @@ func (s *server) dispatchCtx(parent context.Context, req rpcRequest) *rpcRespons
 			tools = append(tools, map[string]any{
 				"name":        t.Name,
 				"title":       t.Title,
-				"description": t.Description,
+				"description": t.describe(s),
 				"inputSchema": t.Schema,
-				"annotations": t.Annotations(),
+				"annotations": t.Annotations(s),
 			})
 		}
 		return &rpcResponse{ID: req.ID, Result: map[string]any{"tools": tools}}
@@ -538,9 +564,11 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 	}
 
 	s.auditToolCall(p.Name, p.Arguments, duration, true, "")
-	return &rpcResponse{ID: req.ID, Result: toolResult{
-		Content: []contentItem{{Type: "text", Text: out.Text}},
-	}}
+	items := []contentItem{{Type: "text", Text: out.Text}}
+	for _, img := range out.Images {
+		items = append(items, contentItem{Type: "image", Data: img.Data, MimeType: img.MimeType})
+	}
+	return &rpcResponse{ID: req.ID, Result: toolResult{Content: items}}
 }
 
 func writeRPC(w http.ResponseWriter, id json.RawMessage, result any, rerr *rpcError) {

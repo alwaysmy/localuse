@@ -26,19 +26,24 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/tunnel/enable", u.handleTunnel(true))
 	mux.HandleFunc("/ui/api/tunnel/disable", u.handleTunnel(false))
 	mux.HandleFunc("/ui/api/jobs", u.handleJobs)
+	mux.HandleFunc("/ui/api/workspaces/add", u.handleWorkspaceAdd)
+	mux.HandleFunc("/ui/api/workspaces/remove", u.handleWorkspaceRemove)
+	mux.HandleFunc("/ui/api/settings", u.handleSettings)
 }
 
 type uiState struct {
-	Name      string        `json:"name"`
-	Version   string        `json:"version"`
-	Uptime    string        `json:"uptime"`
-	Roots     []string      `json:"roots"`
-	Shell     string        `json:"shell"`
-	Tools     []uiTool      `json:"tools"`
-	KeyMasked string        `json:"key_masked"`
-	Tunnel    *tunnelStatus `json:"tunnel,omitempty"`
-	Jobs      []jobSummary  `json:"jobs"`
-	Profiles  []string      `json:"profiles"`
+	Name       string           `json:"name"`
+	Version    string           `json:"version"`
+	Uptime     string           `json:"uptime"`
+	Roots      []string         `json:"roots"`
+	Workspaces []workspaceEntry `json:"workspaces"`
+	Shell      string           `json:"shell"`
+	Tools      []uiTool         `json:"tools"`
+	KeyMasked  string           `json:"key_masked"`
+	Tunnel     *tunnelStatus    `json:"tunnel,omitempty"`
+	Jobs       []jobSummary     `json:"jobs"`
+	Profiles   []string         `json:"profiles"`
+	Settings   map[string]bool  `json:"settings"`
 }
 
 type uiTool struct {
@@ -60,10 +65,15 @@ type jobSummary struct {
 func (u *localUI) state() uiState {
 	s := u.server
 	st := uiState{
-		Name:      serverName,
-		Version:   serverVersion,
-		Uptime:    time.Since(s.started).Round(time.Second).String(),
-		Roots:     s.roots,
+		Name:       serverName,
+		Version:    serverVersion,
+		Uptime:     time.Since(s.started).Round(time.Second).String(),
+		Roots:      s.currentRoots(),
+		Workspaces: s.workspaces.list(),
+		Settings: map[string]bool{
+			"approval_cards": s.settings != nil && s.settings.cardsEnabled(),
+			"heredoc_hint":   s.settings != nil && s.settings.heredocEnabled(),
+		},
 		Shell:     s.shell,
 		KeyMasked: maskKey(s.key),
 	}
@@ -229,6 +239,74 @@ func (u *localUI) handleTunnel(enable bool) http.HandlerFunc {
 	}
 }
 
+type workspaceRequest struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+func (u *localUI) handleWorkspaceAdd(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req workspaceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	entry, err := u.server.workspaces.add(req.Name, req.Path)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "added": entry, "state": u.state()})
+}
+
+func (u *localUI) handleWorkspaceRemove(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req workspaceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if err := u.server.workspaces.remove(req.Name); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
+}
+
+func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req map[string]bool
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if v, ok := req["approval_cards"]; ok {
+		u.server.settings.approvalCards.Store(v)
+	}
+	if v, ok := req["heredoc_hint"]; ok {
+		u.server.settings.heredocHint.Store(v)
+	}
+	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
@@ -290,6 +368,26 @@ var uiTemplate = template.Must(template.New("ui").Parse(`<!doctype html>
 </section>
 
 <section>
+  <h2>Workspaces</h2>
+  <table id="workspaces"><thead><tr><th>Name</th><th>Path</th><th></th></tr></thead><tbody></tbody></table>
+  <div class="row" style="margin-top:10px">
+    <input id="ws-name" placeholder="name (optional)" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit">
+    <input id="ws-path" placeholder="D:\path	o\project" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit;min-width:320px">
+    <button id="btn-ws-add">Add</button>
+    <span id="ws-msg"></span>
+  </div>
+</section>
+
+<section>
+  <h2>Model behaviour</h2>
+  <div class="row">
+    <label><input type="checkbox" id="opt-approval"> Allow/Deny cards</label>
+    <label><input type="checkbox" id="opt-heredoc"> Heredoc hint</label>
+    <span class="muted">changes apply to the next request, no restart</span>
+  </div>
+</section>
+
+<section>
   <h2>Tools</h2>
   <table id="tools"><thead><tr><th>Name</th><th>Hints</th><th>Purpose</th></tr></thead><tbody></tbody></table>
 </section>
@@ -347,6 +445,23 @@ async function refresh() {
       ['Detail', (t.detail || '').slice(0, 300)],
     ]);
   }
+  const wsBody = $('workspaces').querySelector('tbody');
+  wsBody.replaceChildren();
+  for (const w of (s.workspaces || [])) {
+    const tr = el('tr');
+    tr.append(el('td', w.name), el('td', w.path));
+    const action = el('td');
+    const rm = el('button', 'Remove');
+    rm.onclick = () => changeWorkspace('remove', { name: w.name });
+    action.appendChild(rm);
+    tr.appendChild(action);
+    wsBody.appendChild(tr);
+  }
+  if (s.settings) {
+    $('opt-approval').checked = !!s.settings.approval_cards;
+    $('opt-heredoc').checked = !!s.settings.heredoc_hint;
+  }
+
   const toolBody = $('tools').querySelector('tbody');
   toolBody.replaceChildren();
   for (const t of (s.tools || [])) {
@@ -394,6 +509,51 @@ function renderState(s) {
     ['Detail', (t.detail || '').slice(0, 300)],
   ]);
 }
+async function changeWorkspace(action, payload) {
+  $('ws-msg').textContent = 'working…';
+  try {
+    const r = await fetch('/ui/api/workspaces/' + action, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-UI': '1' },
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json();
+    $('ws-msg').textContent = j.ok ? 'done' : ('error: ' + (j.error || 'unknown'));
+    if (j.state) renderWorkspaces(j.state);
+    else refresh();
+  } catch (e) {
+    $('ws-msg').textContent = 'error: ' + e;
+  }
+}
+async function saveSetting(key, value) {
+  try {
+    const r = await fetch('/ui/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-UI': '1' },
+      body: JSON.stringify({ [key]: value }),
+    });
+    const j = await r.json();
+    if (!j.ok) $('ws-msg').textContent = 'error: ' + (j.error || 'unknown');
+  } catch (e) { $('ws-msg').textContent = 'error: ' + e; }
+}
+function renderWorkspaces(s) {
+  const wsBody = $('workspaces').querySelector('tbody');
+  wsBody.replaceChildren();
+  for (const w of (s.workspaces || [])) {
+    const tr = el('tr');
+    tr.append(el('td', w.name), el('td', w.path));
+    const action = el('td');
+    const rm = el('button', 'Remove');
+    rm.onclick = () => changeWorkspace('remove', { name: w.name });
+    action.appendChild(rm);
+    tr.appendChild(action);
+    wsBody.appendChild(tr);
+  }
+}
+$('btn-ws-add').onclick = () => changeWorkspace('add', {
+  name: $('ws-name').value.trim(),
+  path: $('ws-path').value.trim(),
+});
+$('opt-approval').onchange = (e) => saveSetting('approval_cards', e.target.checked);
+$('opt-heredoc').onchange = (e) => saveSetting('heredoc_hint', e.target.checked);
 $('btn-enable').onclick = () => toggle('enable');
 $('btn-disable').onclick = () => toggle('disable');
 refresh();
