@@ -102,8 +102,8 @@ func arrayOf(desc string, item map[string]any) map[string]any {
 	return map[string]any{"type": "array", "description": desc, "items": item}
 }
 
-func buildTools(shell string) []*toolSpec {
-	return []*toolSpec{
+func buildTools(shell string, everythingEnabled bool) []*toolSpec {
+	tools := []*toolSpec{
 		{
 			Name:        "workspace_info",
 			Title:       "Workspace overview",
@@ -158,6 +158,19 @@ func buildTools(shell string) []*toolSpec {
 				"max_bytes":     integer("Output budget in bytes", 98304),
 			}),
 			Handler: handleGitDiff,
+		},
+		{
+			// Only exposed when an Everything HTTP server is configured, so the
+			// model never sees a tool it cannot use.
+			Name:        "find_files",
+			Title:       "Find files across all indexed drives",
+			Description: "Search every fixed drive by file name or path using Everything's NTFS index. Read-only and fast. Use it to locate a file before opening it; supports Everything syntax such as 'ext:pdf datasheet', 'id_rsa', 'path:C:/projects report'. Returns full paths, size and modified time. Paths may be outside the workspace, in which case read_files cannot open them.",
+			ReadOnly:    true,
+			Schema: obj(map[string]any{
+				"query":       str("Everything search expression, e.g. 'ext:pdf usb3' or 'filename:build.log'"),
+				"max_results": integer("Maximum results to return (capped at 100)", 50),
+			}, "query"),
+			Handler: handleFindFiles,
 		},
 		{
 			Name:        "apply_patch",
@@ -261,6 +274,16 @@ func buildTools(shell string) []*toolSpec {
 			Handler: handleJobCancel,
 		},
 	}
+	if !everythingEnabled {
+		filtered := tools[:0]
+		for _, t := range tools {
+			if t.Name != "find_files" {
+				filtered = append(filtered, t)
+			}
+		}
+		tools = filtered
+	}
+	return tools
 }
 
 func handleWorkspaceInfo(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {

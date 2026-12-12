@@ -37,16 +37,17 @@ func (m *multiFlag) String() string     { return strings.Join(*m, ";") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 type config struct {
-	roots        []string
-	listen       string
-	keyFile      string
-	auditPath    string
-	maxBody      int64
-	maxJobs      int
-	tunnelKind   string
-	localPort    int
-	shell        string
-	profilesPath string
+	roots         []string
+	listen        string
+	keyFile       string
+	auditPath     string
+	maxBody       int64
+	maxJobs       int
+	tunnelKind    string
+	everythingURL string
+	localPort     int
+	shell         string
+	profilesPath  string
 }
 
 type server struct {
@@ -59,6 +60,7 @@ type server struct {
 	jobs        *jobManager
 	guard       *commandGuard
 	shell       string
+	everything  *everythingClient
 	profiles    *profileStore
 	patchMu     sync.Mutex
 	started     time.Time
@@ -85,6 +87,7 @@ func main() {
 	flag.StringVar(&cfg.shell, "shell", "pwsh", "shell for shell_exec and job_start: pwsh or bash")
 	flag.StringVar(&cfg.profilesPath, "profiles", "profiles.json", "path to profiles.json (missing file = feature disabled)")
 	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
+	flag.StringVar(&cfg.everythingURL, "everything-url", "http://127.0.0.1:23333", "Everything HTTP server used by find_files; empty disables the tool")
 	flag.Parse()
 
 	if maxBodyMB < 1 {
@@ -147,19 +150,20 @@ func main() {
 	}
 
 	s := &server{
-		roots:     cfg.roots,
-		key:       key,
-		keyPath:   cfg.keyFile,
-		auditPath: cfg.auditPath,
-		maxBody:   cfg.maxBody,
-		audit:     audit,
-		jobs:      jobs,
-		guard:     newCommandGuard(denyPatterns, !noDefaultDeny),
-		shell:     cfg.shell,
-		profiles:  profiles,
-		started:   time.Now(),
+		roots:      cfg.roots,
+		key:        key,
+		keyPath:    cfg.keyFile,
+		auditPath:  cfg.auditPath,
+		maxBody:    cfg.maxBody,
+		audit:      audit,
+		jobs:       jobs,
+		guard:      newCommandGuard(denyPatterns, !noDefaultDeny),
+		shell:      cfg.shell,
+		everything: newEverythingClient(cfg.everythingURL),
+		profiles:   profiles,
+		started:    time.Now(),
 	}
-	s.tools = buildTools(cfg.shell)
+	s.tools = buildTools(cfg.shell, s.everything != nil)
 	s.toolsByName = make(map[string]*toolSpec, len(s.tools))
 	for _, t := range s.tools {
 		s.toolsByName[t.Name] = t

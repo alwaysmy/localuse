@@ -30,7 +30,7 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
   when it happens, is the client's own UI (Gemini shows Allow/Deny based on the tool
   annotations). The one guardrail is a delete hook.
 
-## Tools (12)
+## Tools (13, or 12 without Everything)
 
 | Tool | Hints | Purpose |
 |---|---|---|
@@ -39,6 +39,7 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
 | `search_code` | read-only | regex, glob, context, hit cap |
 | `git_diff` | read-only | working tree / staged / base ref |
 | `list_models` | read-only | configured model profiles with capability descriptions |
+| `find_files` | read-only | whole-machine filename search via the local Everything index (only when `-everything-url` resolves) |
 | `apply_patch` | destructive | atomic multi-file edit, CAS via `expected_sha256`, create/append |
 | `rollback` | destructive | restore the latest (or named) snapshot |
 | `shell_exec` | destructive, open-world | run a command, wait briefly, hand back a `job_id` if still running |
@@ -126,6 +127,22 @@ delete hook, async start/poll/cancel with a real process-tree kill, per-stream j
 offsets, GBK decoding of native tool output, stdin EOF behaviour, detached-child
 handling, the console's cross-site guard, the audit log and the loopback-only
 endpoints. 29 checks.
+
+## Whole-machine search (`find_files`)
+
+If Everything's HTTP server is running, `find_files` answers "where is this file" in
+milliseconds across every fixed drive, using Everything's NTFS index instead of a
+directory walk. It is read-only, so clients that honour hints do not ask for
+confirmation.
+
+It does **not** widen what the file tools can open: the results carry absolute paths,
+and `read_files` still refuses anything outside a configured root. The intended flow is
+"find with `find_files`, then read with `shell_exec` or add that directory as a root".
+
+Everything's HTTP server is a separate service with its own exposure. On this machine
+it listens on `0.0.0.0:23333` with no credentials and file download enabled, so anyone
+on the LAN or tailnet can search the whole index. Bind it to `127.0.0.1` or set a
+username/password in Everything → Tools → Options → HTTP Server.
 
 ## Safety model
 

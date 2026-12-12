@@ -40,7 +40,7 @@ func newTestServer(t *testing.T) *server {
 		jobs:    jobs,
 		shell:   "pwsh",
 	}
-	s.tools = buildTools("pwsh")
+	s.tools = buildTools("pwsh", false)
 	s.toolsByName = map[string]*toolSpec{}
 	for _, tool := range s.tools {
 		s.toolsByName[tool.Name] = tool
@@ -555,5 +555,75 @@ func TestWaitForJobOutputReturnsImmediatelyWhenUnreadBytesExist(t *testing.T) {
 	}
 	if !strings.Contains(out.Text, "already-written") {
 		t.Fatalf("output not returned: %q", out.Text)
+	}
+}
+
+func TestEverythingClientDisabledWhenNoURL(t *testing.T) {
+	if newEverythingClient("") != nil {
+		t.Fatal("empty URL should disable the client")
+	}
+	s := newTestServer(t)
+	args, _ := json.Marshal(map[string]any{"query": "anything"})
+	_, err := handleFindFiles(context.Background(), s, args)
+	if err == nil || !strings.Contains(err.Error(), "everything_disabled") {
+		t.Fatalf("expected everything_disabled, got %v", err)
+	}
+}
+
+func TestEverythingClientUnreachableIsReported(t *testing.T) {
+	s := newTestServer(t)
+	// Port 1 is never served; the error must be actionable, not a hang.
+	s.everything = newEverythingClient("http://127.0.0.1:1")
+	args, _ := json.Marshal(map[string]any{"query": "x"})
+	start := time.Now()
+	_, err := handleFindFiles(context.Background(), s, args)
+	if err == nil {
+		t.Fatal("expected an error for an unreachable Everything server")
+	}
+	if !strings.Contains(err.Error(), "not reachable") {
+		t.Fatalf("unhelpful error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 8*time.Second {
+		t.Fatalf("unreachable server blocked for %v", elapsed)
+	}
+}
+
+func TestFiletimeConversion(t *testing.T) {
+	// 2026-12-06 04:19:46 local, as returned by Everything for a real file.
+	const raw = "134409755868999169"
+	got := filetimeToLocal(raw)
+	if got == "" {
+		t.Fatal("expected a timestamp")
+	}
+	if _, err := time.ParseInLocation("2006-01-02 15:04:05", got, time.Local); err != nil {
+		t.Fatalf("bad format %q: %v", got, err)
+	}
+	if filetimeToLocal("not-a-number") != "" {
+		t.Fatal("invalid input should yield an empty string")
+	}
+}
+
+func TestFindFilesIsHiddenWithoutEverything(t *testing.T) {
+	withTool := buildTools("pwsh", true)
+	withoutTool := buildTools("pwsh", false)
+	count := func(tools []*toolSpec, name string) int {
+		n := 0
+		for _, t := range tools {
+			if t.Name == name {
+				n++
+			}
+		}
+		return n
+	}
+	if count(withTool, "find_files") != 1 {
+		t.Fatal("find_files missing when Everything is enabled")
+	}
+	if count(withoutTool, "find_files") != 0 {
+		t.Fatal("find_files must be hidden when Everything is disabled")
+	}
+	for _, tool := range withTool {
+		if strings.EqualFold(tool.Name, "find_files") && !tool.ReadOnly {
+			t.Fatal("find_files must be read-only so it needs no confirmation")
+		}
 	}
 }

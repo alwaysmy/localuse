@@ -289,6 +289,37 @@ try {
         }
         Assert ($code -eq 403) "expected 403 for a cross-site console POST, got $code"
     }
+    Check "find_files queries Everything and is read-only" {
+        $tools = (Rpc "tools/list" $null 40).result.tools
+        $ff = $tools | Where-Object { $_.name -eq "find_files" }
+        if (-not $ff) { throw "find_files not exposed (is Everything running on 23333?)" }
+        Assert ($ff.annotations.readOnlyHint -eq $true) "find_files is not read-only"
+        $t = Call "find_files" @{ query = "filename:web2local*"; max_results = 3 } 41
+        Assert ($t -match "web2local") "no result for a file that certainly exists: $t"
+    }
+    Check "find_files reports an unreachable Everything server" {
+        # Point a second instance at a dead port and confirm it fails fast.
+        $deadPort = $Port + 1
+        $proc2 = Start-Process -FilePath $exe -ArgumentList @("--listen", "127.0.0.1:$deadPort",
+            "--root", $ws, "--everything-url", "http://127.0.0.1:1",
+            "--key-file", (Join-Path $runtime "secret2.key"),
+            "--audit", (Join-Path $runtime "audit2.jsonl")) -WorkingDirectory $projectDir `
+            -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 1200
+            $key2 = (Get-Content (Join-Path $runtime "secret2.key") -Raw).Trim()
+            $body = '{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"find_files","arguments":{"query":"x","max_results":1}}}'
+            $begin = Get-Date
+            $r = Invoke-RestMethod -Uri "http://127.0.0.1:$deadPort/mcp/$key2" -Method Post `
+                -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType "application/json" `
+                -TimeoutSec 30 -NoProxy
+            $elapsed = ((Get-Date) - $begin).TotalSeconds
+            Assert ($r.result.content[0].text -match "not reachable") "expected an unreachable error, got $($r.result.content[0].text)"
+            Assert ($elapsed -lt 8) "unreachable Everything blocked for $elapsed s"
+        } finally {
+            if ($proc2 -and -not $proc2.HasExited) { $proc2 | Stop-Process -Force }
+        }
+    }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue
         Assert ($log -match '"tool":"shell_exec"') "shell_exec not audited"
