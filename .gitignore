@@ -1,5 +1,6 @@
 .runtime/
 .mcp-trash/
+.worktree/
 *.exe
 *.exe~
 
