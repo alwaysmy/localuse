@@ -37,19 +37,21 @@ func (u *localUI) register(mux *http.ServeMux) {
 }
 
 type uiState struct {
-	Name       string           `json:"name"`
-	Version    string           `json:"version"`
-	Uptime     string           `json:"uptime"`
-	Roots      []string         `json:"roots"`
-	Workspaces []workspaceEntry `json:"workspaces"`
-	Shell      string           `json:"shell"`
-	Tools      []uiTool         `json:"tools"`
-	KeyMasked  string           `json:"key_masked"`
-	Tunnel     *tunnelStatus    `json:"tunnel,omitempty"`
-	Jobs       []jobSummary     `json:"jobs"`
-	Profiles   []string         `json:"profiles"`
-	Settings   map[string]bool  `json:"settings"`
-	CardTools  []string         `json:"card_tools"`
+	Name          string           `json:"name"`
+	Version       string           `json:"version"`
+	Uptime        string           `json:"uptime"`
+	Roots         []string         `json:"roots"`
+	Workspaces    []workspaceEntry `json:"workspaces"`
+	Shell         string           `json:"shell"`
+	Tools         []uiTool         `json:"tools"`
+	KeyMasked     string           `json:"key_masked"`
+	Tunnel        *tunnelStatus    `json:"tunnel,omitempty"`
+	Jobs          []jobSummary     `json:"jobs"`
+	Profiles      []string         `json:"profiles"`
+	Settings      map[string]bool  `json:"settings"`
+	PromptPresets []uiPromptPreset `json:"prompt_presets"`
+	CustomPrompt  string           `json:"custom_prompt"`
+	CardTools     []string         `json:"card_tools"`
 }
 
 type uiTool struct {
@@ -81,7 +83,9 @@ func (u *localUI) state() uiState {
 			"heredoc_hint":  s.settings != nil && s.settings.heredocEnabled(),
 			"redact_output": s.settings == nil || s.settings.redactEnabled(),
 		},
-		CardTools: s.settings.cardTools(),
+		PromptPresets: s.settings.presetsList(),
+		CustomPrompt:  s.settings.getCustomPrompt(),
+		CardTools:     s.settings.cardTools(),
 		Shell:     s.shell,
 		KeyMasked: maskKey(s.currentKey()),
 	}
@@ -303,9 +307,11 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ApprovalCards *[]string `json:"approval_cards"`
-		HeredocHint   *bool     `json:"heredoc_hint"`
-		RedactOutput  *bool     `json:"redact_output"`
+		ApprovalCards *[]string        `json:"approval_cards"`
+		HeredocHint   *bool            `json:"heredoc_hint"`
+		RedactOutput  *bool            `json:"redact_output"`
+		PromptPresets *map[string]bool `json:"prompt_presets"`
+		CustomPrompt  *string          `json:"custom_prompt"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
@@ -319,6 +325,18 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.HeredocHint != nil {
 		if err := u.server.settings.setHeredoc(*req.HeredocHint); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.PromptPresets != nil {
+		if err := u.server.settings.setPresets(*req.PromptPresets); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.CustomPrompt != nil {
+		if err := u.server.settings.setCustomPrompt(*req.CustomPrompt); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}

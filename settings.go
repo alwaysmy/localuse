@@ -5,18 +5,68 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
+type promptPreset struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Instruction string `json:"instruction"`
+	DefaultOn   bool   `json:"default_on"`
+}
+
+type uiPromptPreset struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Enabled     bool   `json:"enabled"`
+}
+
+// builtinPromptPresets are operator-toggleable instruction snippets appended to
+// MCP initialize instructions (and for "heredoc", to shell tool descriptions).
+var builtinPromptPresets = []promptPreset{
+	{
+		ID:          "heredoc",
+		Title:       "Heredoc / here-string guard",
+		Description: "Tell the model to write multi-line scripts via apply_patch instead of bash heredocs or fragile PowerShell here-strings.",
+		Instruction: heredocRule,
+		DefaultOn:   true,
+	},
+	{
+		ID:          "prefer_omp",
+		Title:       "Prefer omp subagent",
+		Description: "Instruct the model to prioritize omp profiles over pi/opencode when delegating local subagent tasks.",
+		Instruction: "\n- When delegating tasks to a local subagent via job_start(profile=...), prefer omp profiles over pi or opencode unless the user specifies otherwise.",
+		DefaultOn:   false,
+	},
+	{
+		ID:          "verify_before_report",
+		Title:       "Verify builds/tests before reporting",
+		Description: "Remind the model to run relevant build/test commands and report exact exit codes before claiming completion.",
+		Instruction: "\n- Always run the relevant build/test suite after code edits and include exact exit codes and failing log paths before reporting completion.",
+		DefaultOn:   false,
+	},
+	{
+		ID:          "concise_reports",
+		Title:       "Concise status reporting",
+		Description: "Keep progress updates brief and grounded in exact paths, counts, and command output without filler.",
+		Instruction: "\n- Keep status updates concise and evidence-backed: cite exact file paths, counts, and command output without filler narration.",
+		DefaultOn:   false,
+	},
+}
+
 // runtimeSettings are the operator switches the local console can flip live.
 // They are persisted to a JSON file so a restart does not undo them.
 type runtimeSettings struct {
-	mu    sync.RWMutex
-	cards map[string]bool // tool names that should advertise destructiveHint
-	file  string
+	mu           sync.RWMutex
+	cards        map[string]bool // tool names that should advertise destructiveHint
+	presets      map[string]bool // enabled preset prompt IDs
+	customPrompt string
+	file         string
 
-	heredoc atomic.Bool
 	// redactOutput masks credential-shaped strings in tool results before they
 	// leave the machine. Off means the model sees raw file content.
 	redactOutput atomic.Bool
@@ -26,20 +76,30 @@ type runtimeSettings struct {
 const cardWildcard = "*"
 
 func newRuntimeSettings(file string) *runtimeSettings {
-	return &runtimeSettings{cards: map[string]bool{}, file: file}
+	presets := make(map[string]bool, len(builtinPromptPresets))
+	for _, p := range builtinPromptPresets {
+		presets[p.ID] = p.DefaultOn
+	}
+	return &runtimeSettings{
+		cards:   map[string]bool{},
+		presets: presets,
+		file:    file,
+	}
 }
 
 type settingsDocument struct {
-	ApprovalCards []string `json:"approval_cards"`
-	HeredocHint   *bool    `json:"heredoc_hint,omitempty"`
-	RedactOutput  *bool    `json:"redact_output,omitempty"`
+	ApprovalCards []string        `json:"approval_cards"`
+	HeredocHint   *bool           `json:"heredoc_hint,omitempty"`
+	RedactOutput  *bool           `json:"redact_output,omitempty"`
+	PromptPresets map[string]bool `json:"prompt_presets,omitempty"`
+	CustomPrompt  string          `json:"custom_prompt,omitempty"`
 }
 
 // loadSettings reads the persisted switches, falling back to the given seed when
 // the file does not exist yet (first run).
 func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool) (*runtimeSettings, error) {
 	rs := newRuntimeSettings(path)
-	rs.heredoc.Store(seedHeredoc)
+	rs.presets["heredoc"] = seedHeredoc
 	rs.redactOutput.Store(seedRedact)
 
 	raw, err := os.ReadFile(path)
@@ -68,22 +128,47 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 		}
 	}
 	if doc.HeredocHint != nil {
-		rs.heredoc.Store(*doc.HeredocHint)
+		rs.presets["heredoc"] = *doc.HeredocHint
 	}
+	for id, on := range doc.PromptPresets {
+		if isKnownPreset(id) {
+			rs.presets[id] = on
+		}
+	}
+	rs.customPrompt = doc.CustomPrompt
 	if doc.RedactOutput != nil {
 		rs.redactOutput.Store(*doc.RedactOutput)
 	}
 	return rs, nil
 }
 
+func isKnownPreset(id string) bool {
+	for _, p := range builtinPromptPresets {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (rs *runtimeSettings) save() error {
 	if rs == nil || rs.file == "" {
 		return nil
 	}
+	rs.mu.RLock()
+	presetsCopy := make(map[string]bool, len(rs.presets))
+	for k, v := range rs.presets {
+		presetsCopy[k] = v
+	}
+	custom := rs.customPrompt
+	rs.mu.RUnlock()
+
 	doc := settingsDocument{
 		ApprovalCards: rs.cardTools(),
-		HeredocHint:   boolPtr(rs.heredoc.Load()),
+		HeredocHint:   boolPtr(presetsCopy["heredoc"]),
 		RedactOutput:  boolPtr(rs.redactOutput.Load()),
+		PromptPresets: presetsCopy,
+		CustomPrompt:  custom,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -167,21 +252,106 @@ func (rs *runtimeSettings) setRedact(on bool) error {
 	return nil
 }
 
-func (rs *runtimeSettings) heredocEnabled() bool {
-	return rs != nil && rs.heredoc.Load()
+func (rs *runtimeSettings) presetEnabled(id string) bool {
+	if rs == nil {
+		return false
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return rs.presets[id]
 }
 
-func (rs *runtimeSettings) setHeredoc(on bool) error {
+func (rs *runtimeSettings) presetsList() []uiPromptPreset {
+	out := make([]uiPromptPreset, 0, len(builtinPromptPresets))
+	for _, p := range builtinPromptPresets {
+		out = append(out, uiPromptPreset{
+			ID:          p.ID,
+			Title:       p.Title,
+			Description: p.Description,
+			Enabled:     rs.presetEnabled(p.ID),
+		})
+	}
+	return out
+}
+
+func (rs *runtimeSettings) setPresets(updates map[string]bool) error {
 	if rs == nil {
 		return nil
 	}
-	prev := rs.heredoc.Load()
-	rs.heredoc.Store(on)
+	rs.mu.Lock()
+	prev := make(map[string]bool, len(rs.presets))
+	for k, v := range rs.presets {
+		prev[k] = v
+	}
+	for id, on := range updates {
+		if isKnownPreset(id) {
+			rs.presets[id] = on
+		}
+	}
+	rs.mu.Unlock()
 	if err := rs.save(); err != nil {
-		rs.heredoc.Store(prev)
+		rs.mu.Lock()
+		rs.presets = prev
+		rs.mu.Unlock()
 		return err
 	}
 	return nil
+}
+
+func (rs *runtimeSettings) getCustomPrompt() string {
+	if rs == nil {
+		return ""
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return rs.customPrompt
+}
+
+func (rs *runtimeSettings) setCustomPrompt(text string) error {
+	if rs == nil {
+		return nil
+	}
+	rs.mu.Lock()
+	prev := rs.customPrompt
+	rs.customPrompt = text
+	rs.mu.Unlock()
+	if err := rs.save(); err != nil {
+		rs.mu.Lock()
+		rs.customPrompt = prev
+		rs.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) heredocEnabled() bool {
+	return rs.presetEnabled("heredoc")
+}
+
+func (rs *runtimeSettings) setHeredoc(on bool) error {
+	return rs.setPresets(map[string]bool{"heredoc": on})
+}
+
+// extraInstructions returns the concatenated enabled preset instructions plus
+// any user-edited custom prompt.
+func (rs *runtimeSettings) extraInstructions() string {
+	if rs == nil {
+		return ""
+	}
+	var b strings.Builder
+	rs.mu.RLock()
+	for _, p := range builtinPromptPresets {
+		if rs.presets[p.ID] {
+			b.WriteString(p.Instruction)
+		}
+	}
+	custom := strings.TrimSpace(rs.customPrompt)
+	rs.mu.RUnlock()
+	if custom != "" {
+		b.WriteString("\n\nUser custom instructions:\n")
+		b.WriteString(custom)
+	}
+	return b.String()
 }
 
 // heredocRule is the instruction text added when the hint is on. The rule exists

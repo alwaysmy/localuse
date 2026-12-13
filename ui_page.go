@@ -139,10 +139,11 @@ const uiPageHTML = `<!doctype html>
   .switch-desc{font-size:12px;color:var(--fg-muted)}
 
   /* ---- forms ---- */
-  input[type=text]{font:inherit;font-size:13px;padding:7px 11px;border-radius:var(--radius-sm);
+  input[type=text],textarea{font:inherit;font-size:13px;padding:7px 11px;border-radius:var(--radius-sm);
                    border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);min-width:0}
-  input[type=text]:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
-  input[type=text]::placeholder{color:var(--fg-faint)}
+  input[type=text]:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+  input[type=text]::placeholder,textarea::placeholder{color:var(--fg-faint)}
+  textarea{width:100%;resize:vertical;line-height:1.45;font-family:var(--mono);font-size:12.5px}
   .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
   .add-row{margin-top:14px}
   .add-row input#ws-path{flex:1;min-width:260px}
@@ -220,14 +221,6 @@ const uiPageHTML = `<!doctype html>
     <div class="card-h"><h2>Behaviour</h2><span class="muted">applies to the next request, no restart</span></div>
     <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
       <label class="switch">
-        <input type="checkbox" id="opt-heredoc">
-        <span class="track"></span>
-        <span class="switch-text">
-          <span class="switch-title">Heredoc hint</span>
-          <span class="switch-desc">Tell the model to write a file with apply_patch instead of an inline script.</span>
-        </span>
-      </label>
-      <label class="switch">
         <input type="checkbox" id="opt-redact">
         <span class="track"></span>
         <span class="switch-text">
@@ -235,6 +228,22 @@ const uiPageHTML = `<!doctype html>
           <span class="switch-desc">Mask API keys, tokens and private-key blocks before results leave this machine.</span>
         </span>
       </label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-h"><h2>Instructions &amp; Prompts</h2><span class="toast" id="prompt-msg"></span></div>
+    <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
+      <div id="prompt-presets" style="display:flex;flex-direction:column;gap:12px"></div>
+      <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:8px">
+        <label for="opt-custom-prompt" class="switch-title">Custom instructions</label>
+        <span class="switch-desc">Appended to MCP initialize instructions (applies on the next session / initialize).</span>
+        <textarea id="opt-custom-prompt" rows="4" placeholder="e.g. Always run go test after edits; prefer omp for subagents..."></textarea>
+        <div class="row">
+          <button class="btn btn-primary btn-sm" id="btn-save-prompt">Save custom prompt</button>
+          <button class="btn btn-sm" id="btn-clear-prompt">Clear</button>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -373,8 +382,12 @@ function render(s) {
   renderWorkspaces(s.workspaces || []);
 
   if (s.settings) {
-    $('opt-heredoc').checked = !!s.settings.heredoc_hint;
     $('opt-redact').checked = s.settings.redact_output !== false;
+  }
+  renderPromptPresets(s.prompt_presets || []);
+  var cpEl = $('opt-custom-prompt');
+  if (cpEl && !window._customPromptDirty && document.activeElement !== cpEl) {
+    cpEl.value = s.custom_prompt || '';
   }
 
   var list = s.tools || [];
@@ -556,9 +569,49 @@ async function copyEndpoint() {
   }
 }
 
+function renderPromptPresets(list) {
+  var box = $('prompt-presets');
+  if (!box) { return; }
+  box.replaceChildren();
+  list.forEach(function (p) {
+    var lab = el('label', null, 'switch');
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = !!p.enabled;
+    cb.onchange = function () { savePromptPreset(p.id, cb.checked); };
+    lab.appendChild(cb);
+    lab.appendChild(el('span', null, 'track'));
+    var txt = el('span', null, 'switch-text');
+    txt.appendChild(el('span', p.title, 'switch-title'));
+    txt.appendChild(el('span', p.description, 'switch-desc'));
+    lab.appendChild(txt);
+    box.appendChild(lab);
+  });
+}
+
+async function savePromptPreset(id, on) {
+  var payload = {};
+  payload[id] = !!on;
+  var j = await post('/ui/api/settings', { prompt_presets: payload });
+  toast('prompt-msg', j.ok ? 'saved' : ('error: ' + (j.error || 'unknown')), j.ok);
+  if (j.state) { render(j.state); }
+}
+
+async function saveCustomPrompt(text) {
+  var j = await post('/ui/api/settings', { custom_prompt: text });
+  if (j.ok) { window._customPromptDirty = false; }
+  toast('prompt-msg', j.ok ? 'custom prompt saved' : ('error: ' + (j.error || 'unknown')), j.ok);
+  if (j.state) { render(j.state); }
+}
+
 $('funnel-toggle').onchange = function (e) { toggleFunnel(e.target.checked); };
-$('opt-heredoc').onchange = function (e) { saveToggle('heredoc_hint', e.target.checked); };
 $('opt-redact').onchange = function (e) { saveToggle('redact_output', e.target.checked); };
+$('opt-custom-prompt').oninput = function () { window._customPromptDirty = true; };
+$('btn-save-prompt').onclick = function () { saveCustomPrompt($('opt-custom-prompt').value); };
+$('btn-clear-prompt').onclick = function () {
+  $('opt-custom-prompt').value = '';
+  saveCustomPrompt('');
+};
 $('btn-ws-add').onclick = function () {
   wsAction('add', { name: $('ws-name').value.trim(), path: $('ws-path').value.trim() });
 };

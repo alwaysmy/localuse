@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	defaultBlobTTL     = 120 * time.Second
-	defaultBlobMaxUses = 2
+	defaultBlobTTL          = 60 * time.Second
+	defaultBlobMaxUses      = 1
+	defaultBlobWriteTimeout = 60 * time.Second
 )
 
 type blobEntry struct {
@@ -137,6 +139,10 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
+	start := time.Now()
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(start.Add(defaultBlobWriteTimeout))
+
 	w.Header().Set("Content-Type", entry.MimeType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -144,5 +150,25 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	_, _ = io.Copy(w, f)
+	written, copyErr := io.Copy(w, f)
+	if s.audit != nil {
+		meta, _ := json.Marshal(map[string]any{
+			"path":   s.relative(entry.Path),
+			"mime":   entry.MimeType,
+			"bytes":  written,
+			"remote": r.RemoteAddr,
+		})
+		errMsg := ""
+		if copyErr != nil {
+			errMsg = copyErr.Error()
+		}
+		s.audit.Write(auditRecord{
+			Time:     time.Now().Format(time.RFC3339),
+			Tool:     "http:blob",
+			Args:     meta,
+			OK:       copyErr == nil,
+			Duration: time.Since(start).Milliseconds(),
+			Error:    errMsg,
+		})
+	}
 }

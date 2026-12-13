@@ -153,9 +153,9 @@ func TestBlobEndpointServesMediaAndExpires(t *testing.T) {
 		{"doc.pdf", "application/pdf", pdfBytes},
 	} {
 		args, _ := json.Marshal(map[string]any{"path": tc.name})
-		out, err := handleReadImage(context.Background(), s, args)
+		out, err := handleRead(context.Background(), s, args)
 		if err != nil {
-			t.Fatalf("handleReadImage(%s): %v", tc.name, err)
+			t.Fatalf("handleRead(%s): %v", tc.name, err)
 		}
 		if !strings.Contains(out.Text, "https://example.ts.net/blob/") {
 			t.Fatalf("expected blob URL in output, got: %s", out.Text)
@@ -214,5 +214,49 @@ func TestProfileBuildArgvCollapsesNewlinesOnWindows(t *testing.T) {
 		if argv[2] != "line1 line2 line3" {
 			t.Fatalf("unexpected collapsed prompt: %q", argv[2])
 		}
+	}
+}
+
+func TestPromptPresetsAndCustomPrompt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	rs, err := loadSettings(path, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rs.heredocEnabled() {
+		t.Fatal("expected heredoc preset enabled by default")
+	}
+	if err := rs.setPresets(map[string]bool{"heredoc": false, "prefer_omp": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rs.setCustomPrompt("Always check USB descriptors carefully."); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := loadSettings(path, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.heredocEnabled() {
+		t.Fatal("expected heredoc preset persisted as false")
+	}
+	if !reloaded.presetEnabled("prefer_omp") {
+		t.Fatal("expected prefer_omp preset persisted as true")
+	}
+	if reloaded.getCustomPrompt() != "Always check USB descriptors carefully." {
+		t.Fatalf("unexpected custom prompt: %q", reloaded.getCustomPrompt())
+	}
+
+	s := newTestServer(t)
+	s.settings = reloaded
+	inst := s.instructions()
+	if strings.Contains(inst, "here-string") {
+		t.Fatal("disabled heredoc preset should not appear in instructions")
+	}
+	if !strings.Contains(inst, "prefer omp profiles") {
+		t.Fatalf("enabled prefer_omp preset missing from instructions: %s", inst)
+	}
+	if !strings.Contains(inst, "Always check USB descriptors carefully.") {
+		t.Fatalf("custom prompt missing from instructions: %s", inst)
 	}
 }

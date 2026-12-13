@@ -101,7 +101,7 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 		switch {
 		case op.Create:
 			if existed {
-				return toolOutput{}, errf("already_exists", "%s already exists; drop create:true or use read_files + old_text", s.relative(abs))
+				return toolOutput{}, errf("already_exists", "%s already exists; drop create:true or use read + old_text", s.relative(abs))
 			}
 			if op.OldText != "" {
 				return toolOutput{}, errf("invalid_args", "%s: create:true requires an empty old_text", s.relative(abs))

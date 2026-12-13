@@ -164,6 +164,6 @@ func handleFindFiles(ctx context.Context, s *server, args json.RawMessage) (tool
 	if res.TotalResults > len(res.Results) {
 		fmt.Fprintf(&b, "\n... showing the %d most recently modified; refine the query or raise max_results\n", len(res.Results))
 	}
-	b.WriteString("\nNote: these paths may be outside the workspace roots. read_files only opens files inside a configured root; use shell or a workspace entry for the rest.")
+	b.WriteString("\nNote: these paths may be outside the workspace roots. read only opens files inside a configured root; use shell or a workspace entry for the rest.")
 	return toolOutput{Text: b.String()}, nil
 }

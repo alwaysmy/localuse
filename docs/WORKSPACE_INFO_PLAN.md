@@ -55,10 +55,13 @@
   - `git_diff` 新增 `cwd` 参数，经 `resolvePathAt` + `hasPathPrefix(dir, base)` 双重校验，防止越界或跨 workspace 读取。
 - `query.go`：
   - 修复 `job_query` tail 模式（不传 `offset` / `err_offset`）叠加 `grep` 时把 `status`/`exit_code`/`job_id` 元数据一并滤掉的 Bug，改为只对 `stdout`/`stderr` 正文执行 `filterLines`。
-- `blob.go` + `image.go` + `main.go`：
-  - 新增 `/blob/<token>` 临时签名媒体下载端点（256-bit 随机 token、120s TTL、最多 2 次下载、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`），支持 PNG/JPEG/GIF/WebP、MP4/WebM、PDF（`maxMediaBytes = 64 MiB`）。
-  - 在已鉴权的 `/mcp/<key>` 请求上通过 `recordPublicHost(r)` 自动记录公网入口（兼容 Tailscale Funnel、Cloudflare Tunnel、ngrok 及混合反代）。
+- `blob.go` + `image.go` + `tools.go` + `main.go`：
+  - 将原 `read_files` 与 `read_image` 合并为统一只读工具 **`read`**（支持单文件 `path` 简写或最多 8 项 `files` 批量读取），按魔数自动区分文本与媒体（PNG/JPEG/GIF/WebP、MP4/WebM、PDF，上限 `maxMediaBytes = 64 MiB`）。
+  - 新增 `/blob/<token>` 临时签名媒体下载端点（256-bit 随机 token、**60s TTL**、**最多 1 次下载**即失效、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、单请求 60s `SetWriteDeadline` 防慢客户端挂起，并在 `audit.jsonl` 记录 `http:blob` 访问日志但不落盘 token）。
+  - 安全说明：`/blob/<token>` 刻意不走 `/mcp/<key>` 鉴权（供云端沙盒 `curl` 拉取），依赖 256-bit capability token + 60s/1 次消费收敛泄露窗口；`recordPublicHost(r)` 仅在已鉴权的 `/mcp/<key>` 请求上记录公网入口，优先读 `X-Forwarded-Proto`（若被反代剥离则默认 `https`），兼容 Tailscale Funnel、Cloudflare Tunnel、ngrok 及混合反代。
   - 实测通过 Tailscale Funnel 端到端拉取并原生多模态读取图片（`poster.png` / `poster_v2.png`）、视频（`showcase.mp4` / `showcase_v2.mp4`）与 9 页 PDF（`Strata-Paper.pdf`）均成功。
+- `settings.go` + `ui.go` + `ui_page.go`：
+  - 将原单一 `Heredoc hint` 开关升级为 **Instructions & Prompts** 配置区：支持独立勾选多条预制提示词（含 `heredoc`、`prefer_omp`、`verify_before_report`、`concise_reports`），并支持自由编辑与保存 `custom_prompt`，下次 `initialize` 即刻生效（无需重启）。
 - `profiles.go`：
   - Windows 下 `BuildArgv` 将多行 `prompt` 中的 `\r\n`/`\n` 折叠为空格，修复 `.cmd`/`.ps1` shim（如 `pi.cmd`）在首个换行截断提示词的问题。
 - `scripts/hot_swap.ps1`：

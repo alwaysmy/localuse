@@ -64,7 +64,7 @@ func TestProtectedKeyCannotBeRead(t *testing.T) {
 	args, _ := json.Marshal(map[string]any{
 		"files": []map[string]any{{"path": s.keyPath}},
 	})
-	_, err := handleReadFiles(context.Background(), s, args)
+	_, err := handleRead(context.Background(), s, args)
 	if err == nil {
 		t.Fatal("expected reading the key file to be rejected")
 	}
@@ -719,9 +719,9 @@ func TestToolsUseSelectedWorkspace(t *testing.T) {
 	}
 
 	args, _ := json.Marshal(map[string]any{"workspace": wsB, "files": []map[string]any{{"path": "in-b.txt"}}})
-	out, err := handleReadFiles(context.Background(), s, args)
+	out, err := handleRead(context.Background(), s, args)
 	if err != nil {
-		t.Fatalf("read_files with workspace=b: %v", err)
+		t.Fatalf("read with workspace=b: %v", err)
 	}
 	if !strings.Contains(out.Text, "bbb") {
 		t.Fatalf("wrong workspace read: %q", out.Text)
@@ -729,7 +729,7 @@ func TestToolsUseSelectedWorkspace(t *testing.T) {
 
 	// The same relative path must not leak into workspace a.
 	args, _ = json.Marshal(map[string]any{"workspace": wsB, "files": []map[string]any{{"path": "in-a.txt"}}})
-	if _, err := handleReadFiles(context.Background(), s, args); err == nil {
+	if _, err := handleRead(context.Background(), s, args); err == nil {
 		t.Fatal("a file from another workspace should not resolve")
 	}
 }
@@ -883,9 +883,9 @@ func TestReadImageReturnsImageBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	args, _ := json.Marshal(map[string]any{"path": "dot.png"})
-	out, err := handleReadImage(context.Background(), s, args)
+	out, err := handleRead(context.Background(), s, args)
 	if err != nil {
-		t.Fatalf("read_image: %v", err)
+		t.Fatalf("read(dot.png): %v", err)
 	}
 	if len(out.Images) != 1 || out.Images[0].MimeType != "image/png" {
 		t.Fatalf("expected one PNG image block, got %+v", out.Images)
@@ -895,30 +895,46 @@ func TestReadImageReturnsImageBlock(t *testing.T) {
 	}
 }
 
-func TestReadImageRejectsNonImage(t *testing.T) {
+func TestReadDistinguishesTextSVGAndUnknownBinary(t *testing.T) {
 	s := newTestServer(t)
 	if err := os.WriteFile(filepath.Join(s.roots[0], "notes.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	args, _ := json.Marshal(map[string]any{"path": "notes.txt"})
-	if _, err := handleReadImage(context.Background(), s, args); err == nil {
-		t.Fatal("a text file must not be returned as an image")
+	out, err := handleRead(context.Background(), s, args)
+	if err != nil {
+		t.Fatalf("read(notes.txt): %v", err)
 	}
-	// SVG is rejected on purpose: it can carry script.
+	if len(out.Images) != 0 || !strings.Contains(out.Text, "hello") {
+		t.Fatalf("text file should return text without image blocks: text=%q images=%d", out.Text, len(out.Images))
+	}
+	// SVG must never be returned as an image block (it can carry script); read returns its text source.
 	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
 	if err := os.WriteFile(filepath.Join(s.roots[0], "x.svg"), svg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	args, _ = json.Marshal(map[string]any{"path": "x.svg"})
-	if _, err := handleReadImage(context.Background(), s, args); err == nil {
-		t.Fatal("SVG must be rejected")
+	out, err = handleRead(context.Background(), s, args)
+	if err != nil {
+		t.Fatalf("read(x.svg): %v", err)
+	}
+	if len(out.Images) != 0 {
+		t.Fatal("SVG must never be returned as an image block")
+	}
+	// Unknown binary file must still be rejected as binary_file.
+	if err := os.WriteFile(filepath.Join(s.roots[0], "raw.bin"), []byte{0x00, 0x01, 0x02, 0x03, 0x00, 0xff}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, _ = json.Marshal(map[string]any{"path": "raw.bin"})
+	if _, err := handleRead(context.Background(), s, args); err == nil || !strings.Contains(err.Error(), "binary_file") {
+		t.Fatalf("expected binary_file error for unknown binary, got: %v", err)
 	}
 }
 
-func TestReadImageRejectsPathOutsideWorkspace(t *testing.T) {
+func TestReadRejectsPathOutsideWorkspace(t *testing.T) {
 	s := newTestServer(t)
 	args, _ := json.Marshal(map[string]any{"path": `C:\Windows\win.ini`})
-	if _, err := handleReadImage(context.Background(), s, args); err == nil {
+	if _, err := handleRead(context.Background(), s, args); err == nil {
 		t.Fatal("path outside the workspace must be rejected")
 	}
 }
