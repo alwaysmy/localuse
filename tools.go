@@ -201,6 +201,7 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 			ReadOnly:    true,
 			Schema: obj(map[string]any{
 				"workspace":     str("Name of a configured workspace"),
+				"cwd":           str("Optional subdirectory (e.g. a nested git worktree), relative to the workspace"),
 				"staged":        boolean("Show staged changes", false),
 				"base_ref":      str("Optional base ref such as HEAD or main"),
 				"paths":         arrayOf("Optional path filters", map[string]any{"type": "string"}),
@@ -438,7 +439,7 @@ func handleWorkspaceInfo(ctx context.Context, s *server, args json.RawMessage) (
 
 func skipDir(name string) bool {
 	switch name {
-	case ".git", "node_modules", "target", "dist", ".mcp-trash", ".runtime", "__pycache__", ".venv":
+	case ".git", "node_modules", "target", "dist", ".mcp-trash", ".runtime", ".worktree", ".worktrees", "__pycache__", ".venv":
 		return true
 	}
 	return false
@@ -717,6 +718,7 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 func handleGitDiff(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {
 		Workspace    string   `json:"workspace"`
+		Cwd          string   `json:"cwd"`
 		Staged       bool     `json:"staged"`
 		BaseRef      string   `json:"base_ref"`
 		Paths        []string `json:"paths"`
@@ -749,7 +751,18 @@ func handleGitDiff(ctx context.Context, s *server, args json.RawMessage) (toolOu
 	if baseErr != nil {
 		return toolOutput{}, baseErr
 	}
-	out, err := runGit(ctx, base, gitArgs...)
+	dir := base
+	if strings.TrimSpace(a.Cwd) != "" {
+		var err error
+		dir, err = s.resolvePathAt(base, a.Cwd)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		if !hasPathPrefix(dir, base) {
+			return toolOutput{}, errf("invalid_path", "cwd %q must stay inside workspace %q", a.Cwd, s.relative(base))
+		}
+	}
+	out, err := runGit(ctx, dir, gitArgs...)
 	if err != nil {
 		return toolOutput{}, errf("git_failed", "%v", err)
 	}

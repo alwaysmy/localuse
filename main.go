@@ -76,6 +76,9 @@ type server struct {
 	tools       []*toolSpec
 	toolsByName map[string]*toolSpec
 	ui          *localUI
+	blobs       *blobStore
+	publicMu    sync.RWMutex
+	lastPublicURL string
 }
 
 func main() {
@@ -204,6 +207,7 @@ func main() {
 		settings:   settings,
 		profiles:   profiles,
 		started:    time.Now(),
+		blobs:      newBlobStore(),
 	}
 	s.tools = buildTools(cfg.shell, s.everything != nil)
 	s.toolsByName = make(map[string]*toolSpec, len(s.tools))
@@ -263,6 +267,7 @@ func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/mcp/", s.handleMCP)
+	mux.HandleFunc("/blob/", s.handleBlob)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			http.Redirect(w, r, "/ui", http.StatusFound)
@@ -415,6 +420,7 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.recordPublicHost(r)
 	// A browser page cannot know the key, but if the key leaks we still do not
 	// want arbitrary origins driving this server. Server-to-server calls from
 	// Gemini carry no Origin header, so only a wrong one is rejected.

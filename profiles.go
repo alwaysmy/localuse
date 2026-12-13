@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -95,6 +96,14 @@ func extractPlaceholders(s string) []string {
 // BuildArgv substitutes {model} and {prompt} in the command template. If
 // {prompt} is absent, the prompt is appended as the last argument.
 func (p *profile) BuildArgv(prompt string) ([]string, error) {
+	// Windows .cmd/.ps1 shims (such as pi.cmd / pi.ps1) truncate command-line
+	// arguments at raw CR/LF bytes. Collapse newlines so multi-line prompts
+	// reach the backend intact.
+	if runtime.GOOS == "windows" && strings.ContainsAny(prompt, "\r\n") {
+		prompt = strings.ReplaceAll(prompt, "\r\n", "\n")
+		prompt = strings.ReplaceAll(prompt, "\r", "\n")
+		prompt = strings.Join(strings.Split(prompt, "\n"), " ")
+	}
 	argv := make([]string, 0, len(p.Command)+1)
 	hasPrompt := false
 	for _, arg := range p.Command {

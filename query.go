@@ -70,9 +70,13 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 	}
 
 	if a.Offset == nil && a.ErrOffset == nil {
-		out := jobResult(j, a.MaxBytes)
-		out.Text = filterLines(out.Text, a.Grep, a.IgnoreCase)
-		return out, nil
+		meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
+		stdout, _, _ := readTail(j.OutPath, a.MaxBytes)
+		stderr, _, _ := readTail(j.ErrPath, a.MaxBytes/2)
+		stdout = filterLines(stripAnsi(stdout), a.Grep, a.IgnoreCase)
+		stderr = filterLines(stripAnsi(stderr), a.Grep, a.IgnoreCase)
+		text := fmt.Sprintf("%s\n\n[stdout]\n%s\n[stderr]\n%s", string(meta), stdout, stderr)
+		return toolOutput{Text: text}, nil
 	}
 
 	var outOff, errOff int64

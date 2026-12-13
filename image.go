@@ -18,26 +18,37 @@ type imageContent struct {
 	MimeType string
 }
 
-// allowedImageTypes maps the sniffed magic bytes to a MIME type. SVG, HTML and
-// BMP are rejected: SVG can carry script, and neither is something a model can
-// reason about as a bitmap.
-func sniffImageType(head []byte) (string, bool) {
+// sniffMediaType maps the sniffed magic bytes to a MIME type and whether it
+// can be returned inline as an MCP image block. SVG and HTML are rejected.
+func sniffMediaType(head []byte) (mime string, isImage bool, ok bool) {
 	switch {
 	case len(head) >= 8 && string(head[:8]) == "\x89PNG\r\n\x1a\n":
-		return "image/png", true
+		return "image/png", true, true
 	case len(head) >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF:
-		return "image/jpeg", true
+		return "image/jpeg", true, true
 	case len(head) >= 6 && (string(head[:6]) == "GIF87a" || string(head[:6]) == "GIF89a"):
-		return "image/gif", true
+		return "image/gif", true, true
 	case len(head) >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WEBP":
-		return "image/webp", true
+		return "image/webp", true, true
+	case len(head) >= 12 && string(head[4:8]) == "ftyp":
+		return "video/mp4", false, true
+	case len(head) >= 4 && head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3:
+		return "video/webm", false, true
+	case len(head) >= 5 && string(head[:5]) == "%PDF-":
+		return "application/pdf", false, true
 	}
-	return "", false
+	return "", false, false
+}
+
+func sniffImageType(head []byte) (string, bool) {
+	mime, isImage, ok := sniffMediaType(head)
+	return mime, ok && isImage
 }
 
 const (
 	maxImageBytes  = 8 << 20
-	maxImageBudget = 3 << 20 // keep the JSON-RPC payload sane
+	maxMediaBytes  = 64 << 20 // temporary /blob/<token> download cap (video/PDF/large images)
+	maxImageBudget = 3 << 20  // keep the inline JSON-RPC payload sane
 )
 
 func handleReadImage(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
@@ -66,28 +77,52 @@ func handleReadImage(ctx context.Context, s *server, args json.RawMessage) (tool
 	if info.IsDir() {
 		return toolOutput{}, errf("is_a_directory", "%s is a directory", s.relative(p))
 	}
-	if info.Size() > maxImageBytes {
-		return toolOutput{}, errf("image_too_large", "%s is %d bytes; the limit is %d", s.relative(p), info.Size(), maxImageBytes)
+	if info.Size() > maxMediaBytes {
+		return toolOutput{}, errf("image_too_large", "%s is %d bytes; the limit is %d", s.relative(p), info.Size(), maxMediaBytes)
 	}
-	raw, readErr := os.ReadFile(p)
-	if readErr != nil {
-		return toolOutput{}, errf("read_failed", "%s: %v", s.relative(p), readErr)
+	f, openErr := os.Open(p)
+	if openErr != nil {
+		return toolOutput{}, errf("read_failed", "%s: %v", s.relative(p), openErr)
 	}
-	mime, ok := sniffImageType(raw)
+	head := make([]byte, 32)
+	n, _ := f.Read(head)
+	_ = f.Close()
+	mime, isImage, ok := sniffMediaType(head[:n])
 	if !ok {
 		return toolOutput{}, errf("unsupported_image",
-			"%s is not a PNG, JPEG, GIF or WebP file; use read_files for text or shell for other formats", s.relative(p))
-	}
-	if len(raw) > maxImageBudget {
-		return toolOutput{}, errf("image_too_large",
-			"%s is %d bytes, above the %d byte inline limit; downscale it first", s.relative(p), len(raw), maxImageBudget)
+			"%s is not a supported image, video (MP4/WebM) or PDF file; use read_files for text or shell for other formats", s.relative(p))
 	}
 
-	note := fmt.Sprintf("%s (%s, %d bytes) returned as an image block. If your client does not display images, run a shell command to inspect it instead.", s.relative(p), mime, len(raw))
-	return toolOutput{
-		Text:   note,
-		Images: []imageContent{{Data: base64.StdEncoding.EncodeToString(raw), MimeType: mime}},
-	}, nil
+	var blobURL string
+	if s.blobs != nil {
+		if pub := s.publicBaseURL(); pub != "" {
+			tok := s.blobs.issue(p, mime, defaultBlobTTL, defaultBlobMaxUses)
+			blobURL = pub + "/blob/" + tok
+		}
+	}
+
+	if isImage && info.Size() <= maxImageBudget {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return toolOutput{}, errf("read_failed", "%s: %v", s.relative(p), readErr)
+		}
+		note := fmt.Sprintf("%s (%s, %d bytes) returned as an image block.", s.relative(p), mime, len(raw))
+		if blobURL != "" {
+			note += fmt.Sprintf("\ndownload_url: %s (valid %ds, %d downloads)", blobURL, int(defaultBlobTTL.Seconds()), defaultBlobMaxUses)
+		}
+		return toolOutput{
+			Text:   note,
+			Images: []imageContent{{Data: base64.StdEncoding.EncodeToString(raw), MimeType: mime}},
+		}, nil
+	}
+
+	if blobURL == "" {
+		return toolOutput{}, errf("image_too_large",
+			"%s (%s, %d bytes) cannot be inlined and no public tunnel URL is active for temporary download", s.relative(p), mime, info.Size())
+	}
+	note := fmt.Sprintf("%s (%s, %d bytes) ready for temporary download.\ndownload_url: %s (valid %ds, %d downloads)",
+		s.relative(p), mime, info.Size(), blobURL, int(defaultBlobTTL.Seconds()), defaultBlobMaxUses)
+	return toolOutput{Text: note}, nil
 }
 
 // imageExtHint is used in tool descriptions so the model knows what is accepted.

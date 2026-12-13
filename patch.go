@@ -143,7 +143,7 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 			}
 		}
 
-		if strings.Contains(string(after), "[REDACTED") {
+		if introducesRedactedPlaceholder(op.OldText, op.NewText) {
 			return toolOutput{}, errf("redaction_placeholder",
 				"%s: the new content contains a [REDACTED] placeholder; never write redacted text back to disk", s.relative(abs))
 		}
@@ -170,7 +170,7 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 		if !p.existed {
 			action = "created"
 		}
-		written = append(written, fmt.Sprintf("%s %s (+%d/-%d bytes)", action, s.relative(p.abs), len(p.after), len(p.before)))
+		written = append(written, fmt.Sprintf("%s %s (%+d bytes, %d total, sha256:%s)", action, s.relative(p.abs), len(p.after)-len(p.before), len(p.after), sha256Hex(p.after)[:16]))
 		_ = i
 	}
 
@@ -241,3 +241,31 @@ func normalizeNewlines(s string) string {
 }
 
 var _ = filepath.Separator
+// introducesRedactedPlaceholder reports whether newText introduces any line
+// containing a redaction placeholder that was not already present in oldText.
+// This allows editing files that legitimately contain the literal (such as
+// redaction code or tests) while blocking both net-new placeholders and
+// equal-count swaps.
+func introducesRedactedPlaceholder(oldText, newText string) bool {
+	if !strings.Contains(newText, "[REDACTED") {
+		return false
+	}
+	oldCounts := map[string]int{}
+	for _, line := range strings.Split(normalizeNewlines(oldText), "\n") {
+		if strings.Contains(line, "[REDACTED") {
+			oldCounts[line]++
+		}
+	}
+	newCounts := map[string]int{}
+	for _, line := range strings.Split(normalizeNewlines(newText), "\n") {
+		if strings.Contains(line, "[REDACTED") {
+			newCounts[line]++
+		}
+	}
+	for line, n := range newCounts {
+		if n > oldCounts[line] {
+			return true
+		}
+	}
+	return false
+}
