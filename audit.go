@@ -38,7 +38,13 @@ func (a *auditLog) Write(rec auditRecord) {
 	defer a.mu.Unlock()
 	b, err := json.Marshal(rec)
 	if err != nil {
-		return
+		// Args is a json.RawMessage, so a malformed payload fails the whole
+		// marshal. Losing the line would hide the call entirely; drop the
+		// payload and keep the metadata instead.
+		rec.Args = nil
+		if b, err = json.Marshal(rec); err != nil {
+			return
+		}
 	}
 	_, _ = a.file.Write(append(b, '\n'))
 }

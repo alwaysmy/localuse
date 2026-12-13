@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,24 @@ func (b *blobStore) issue(path, mimeType string, ttl time.Duration, maxUses int)
 		UsesLeft:  maxUses,
 	}
 	return token
+}
+
+// peek returns a live entry without spending one of its uses. A HEAD probe (a
+// link preview, a curl -I, a browser preflight) must not burn the single
+// download a GET is entitled to.
+func (b *blobStore) peek(token string) (blobEntry, bool) {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e, ok := b.items[token]
+	if !ok {
+		return blobEntry{}, false
+	}
+	if now.After(e.ExpiresAt) || e.UsesLeft <= 0 {
+		delete(b.items, token)
+		return blobEntry{}, false
+	}
+	return *e, true
 }
 
 func (b *blobStore) take(token string) (blobEntry, bool) {
@@ -127,7 +146,12 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	entry, ok := s.blobs.take(token)
+	entry, ok := blobEntry{}, false
+	if r.Method == http.MethodHead {
+		entry, ok = s.blobs.peek(token)
+	} else {
+		entry, ok = s.blobs.take(token)
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -138,6 +162,11 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 
 	start := time.Now()
 	rc := http.NewResponseController(w)
@@ -146,6 +175,7 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", entry.MimeType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return

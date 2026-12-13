@@ -43,6 +43,11 @@ var serverKeyRedaction = regexp.MustCompile(`[A-Za-z0-9_-]{43}`)
 // redactText removes credential-shaped strings from text that is about to be
 // returned to a remote model. It is a safety net, not a guarantee: a secret in
 // an unusual format still passes through.
+//
+// /blob/<token> URLs are deliberately not masked here: the token is the
+// payload the model must fetch, it dies after 60 seconds and one download, and
+// masking it would only break `read` while redaction is on. The audit log
+// records the path, size, MIME type and remote address without the token.
 func redactText(s, ownKey string) (string, bool) {
 	changed := false
 	for _, re := range defaultRedactions {
@@ -94,18 +99,41 @@ func replaceCaptures(re *regexp.Regexp, s, replacement string) string {
 
 // redactArgs keeps the audit log readable while removing obvious credentials
 // and capping very large payloads (file contents, patches).
+//
+// The result must always be valid JSON. auditRecord.Args is a json.RawMessage,
+// so json.Marshal validates it: one bad byte and the whole record is dropped
+// without a trace. Cutting raw JSON at 2048 bytes splits strings and escapes
+// routinely, so an oversized payload is stored as a small JSON object instead
+// of a torn fragment.
 func redactArgs(args json.RawMessage) json.RawMessage {
 	if len(args) == 0 {
 		return nil
 	}
 	s := string(args)
 	for _, re := range defaultRedactions {
-		s = re.ReplaceAllString(s, "[REDACTED]")
+		// Capture-only replacement keeps keys, quotes and braces where they are.
+		s = replaceCaptures(re, s, redactedPlaceholder)
 	}
 	if len(s) > 2048 {
-		s = s[:2048] + "...(truncated)"
+		head := strings.ToValidUTF8(s[:2048], "")
+		if b, err := json.Marshal(map[string]any{
+			"truncated": true,
+			"bytes":     len(args),
+			"head":      head,
+		}); err == nil {
+			return b
+		}
+		return json.RawMessage(`{"truncated":true}`)
 	}
-	return json.RawMessage(strings.ToValidUTF8(s, ""))
+	s = strings.ToValidUTF8(s, "")
+	if json.Valid([]byte(s)) {
+		return json.RawMessage(s)
+	}
+	b, err := json.Marshal(map[string]any{"unparsed": s})
+	if err != nil {
+		return json.RawMessage(`{"truncated":true}`)
+	}
+	return b
 }
 
 var _ = serverKeyRedaction

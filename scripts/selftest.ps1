@@ -122,7 +122,7 @@ try {
     }
     Check "read tools are readOnlyHint=true" {
         foreach ($t in (Rpc "tools/list" $null 4).result.tools) {
-            if ($t.name -in @("workspace_info", "read_files", "search_code", "git_diff", "job_query", "list_models")) {
+            if ($t.name -in @("workspace_info", "read", "search_code", "git_diff", "job_query", "list_models")) {
                 Assert ($t.annotations.readOnlyHint -eq $true) "$($t.name) not read-only"
             }
         }
@@ -132,8 +132,8 @@ try {
         $t = Call "workspace_info" @{ depth = 2 }
         Assert ($t -match "hello\.txt") "hello.txt missing"
     }
-    Check "read_files returns content and sha256" {
-        $t = Call "read_files" @{ files = @(@{ path = "hello.txt" }) }
+    Check "read returns content and sha256" {
+        $t = Call "read" @{ files = @(@{ path = "hello.txt" }) }
         Assert ($t -match "alpha") "no content"
         Assert ($t -match "sha256:[0-9a-f]{16}") "no sha256"
     }
@@ -144,10 +144,10 @@ try {
     Check "apply_patch edits then rollback restores" {
         $r = Call "apply_patch" @{ edits = @(@{ path = "hello.txt"; old_text = "beta"; new_text = "gamma" }) }
         Assert ($r -match "edited") "patch failed: $r"
-        $after = Call "read_files" @{ files = @(@{ path = "hello.txt" }) }
+        $after = Call "read" @{ files = @(@{ path = "hello.txt" }) }
         Assert ($after -match "gamma") "edit not applied"
         $null = Call "rollback" @{}
-        $back = Call "read_files" @{ files = @(@{ path = "hello.txt" }) }
+        $back = Call "read" @{ files = @(@{ path = "hello.txt" }) }
         Assert ($back -match "beta") "rollback did not restore"
     }
     Check "apply_patch rejects stale sha" {
@@ -156,11 +156,11 @@ try {
         Assert ($text -match "sha_mismatch") "expected sha_mismatch, got $text"
     }
     Check "path escape outside root is rejected" {
-        $r = Rpc "tools/call" @{ name = "read_files"; arguments = @{ files = @(@{ path = "C:/Windows/win.ini" }) } } 12
+        $r = Rpc "tools/call" @{ name = "read"; arguments = @{ files = @(@{ path = "C:/Windows/win.ini" }) } } 12
         Assert ($r.result.content[0].text -match "path_outside_root") "escape not rejected"
     }
     Check "control key file is not readable" {
-        $r = Rpc "tools/call" @{ name = "read_files"; arguments = @{ files = @(@{ path = "..\runtime\secret.key" }) } } 13
+        $r = Rpc "tools/call" @{ name = "read"; arguments = @{ files = @(@{ path = "..\runtime\secret.key" }) } } 13
         Assert ($r.result.content[0].text -match "protected_path|path_outside_root") "key file readable"
     }
     Check "dangerous command is denied" {
@@ -372,11 +372,11 @@ try {
                 -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
             Assert ($add.ok -eq $true) "add failed: $($add.error)"
 
-            $t = Call "read_files" @{ workspace = "selftest-b"; files = @(@{ path = "other.txt" }) } 63
+            $t = Call "read" @{ workspace = "selftest-b"; files = @(@{ path = "other.txt" }) } 63
             Assert ($t -match "workspace-b-content") "did not read from the second workspace: $t"
 
             # The first workspace must not see it.
-            $r = Rpc "tools/call" @{ name = "read_files"; arguments = @{ workspace = "selftest-b"; files = @(@{ path = "hello.txt" }) } } 64
+            $r = Rpc "tools/call" @{ name = "read"; arguments = @{ workspace = "selftest-b"; files = @(@{ path = "hello.txt" }) } } 64
             Assert ($r.result.content[0].text -match '"error"') "cross-workspace relative path leaked"
 
             $rm = Invoke-RestMethod -Uri "$base/ui/api/workspaces/remove" -Method Post `
@@ -387,12 +387,12 @@ try {
             Remove-Item -Recurse -Force $wsB -ErrorAction SilentlyContinue
         }
     }
-    Check "read_image returns an image block" {
+    Check "read returns an image block" {
         $png = Join-Path $ws "dot.png"
         [System.IO.File]::WriteAllBytes($png, [byte[]]@(
             0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
             0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,0x89))
-        $r = Rpc "tools/call" @{ name = "read_image"; arguments = @{ path = "dot.png" } } 65
+        $r = Rpc "tools/call" @{ name = "read"; arguments = @{ path = "dot.png" } } 65
         $blocks = @($r.result.content)
         Assert ($blocks.Count -ge 2) "expected a text plus an image block, got $($blocks.Count)"
         Assert ($blocks[-1].type -eq "image") "no image block returned"
@@ -415,14 +415,14 @@ try {
         Set-Content -Path (Join-Path $ws "fake-secret.txt") -Value 'api_key = "sk-abcdefghijklmnopqrstuvwxyz012345"' -NoNewline
 
         # default: the value must reach the model unchanged
-        $t = Call "read_files" @{ files = @(@{ path = "fake-secret.txt" }) } 72
+        $t = Call "read" @{ files = @(@{ path = "fake-secret.txt" }) } 72
         Assert ($t -match "sk-abcdefghijklmnopqrstuvwxyz012345") "redaction should be off by default"
 
         # enabled: value masked, key name and both quotes preserved
         $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
             -Body ([System.Text.Encoding]::UTF8.GetBytes('{"redact_output":true}')) `
             -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
-        $masked = Call "read_files" @{ files = @(@{ path = "fake-secret.txt" }) } 73
+        $masked = Call "read" @{ files = @(@{ path = "fake-secret.txt" }) } 73
         Assert ($masked -notmatch "sk-abcdefghijklmnopqrstuvwxyz012345") "secret leaked while redaction was on"
         Assert ($masked -match 'api_key = "\[REDACTED\]"') "redaction broke the key name or quotes: $masked"
 
@@ -468,7 +468,7 @@ try {
         $utf16 = Join-Path $ws "utf16.txt"
         [System.IO.File]::WriteAllBytes($utf16, [byte[]]@(
             0xFF,0xFE, 0x4B,0x6D, 0xD5,0x8B))
-        $t = Call "read_files" @{ files = @(@{ path = "utf16.txt" }) } 87
+        $t = Call "read" @{ files = @(@{ path = "utf16.txt" }) } 87
         Assert ($t -match "UTF-16LE") "no decode note: $t"
         Assert ($t -match "测试") "text was not decoded: $t"
     }

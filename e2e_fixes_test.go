@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -164,7 +165,18 @@ func TestBlobEndpointServesMediaAndExpires(t *testing.T) {
 		rest := out.Text[idx:]
 		blobPath := strings.Fields(rest)[0]
 
-		// Up to defaultBlobMaxUses (2) downloads succeed; 3rd returns 404.
+		// A HEAD probe (curl -I, link preview) must not spend the download:
+		// it reports the size and leaves the one GET available.
+		head := httptest.NewRecorder()
+		s.handleBlob(head, httptest.NewRequest(http.MethodHead, blobPath, nil))
+		if head.Code != http.StatusOK {
+			t.Fatalf("%s HEAD: status %d", tc.name, head.Code)
+		}
+		if got := head.Header().Get("Content-Length"); got != strconv.Itoa(len(tc.want)) {
+			t.Fatalf("%s HEAD Content-Length=%q, want %d", tc.name, got, len(tc.want))
+		}
+
+		// Up to defaultBlobMaxUses downloads succeed; the next returns 404.
 		for i := 0; i < defaultBlobMaxUses; i++ {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, blobPath, nil)

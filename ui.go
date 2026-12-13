@@ -86,8 +86,8 @@ func (u *localUI) state() uiState {
 		PromptPresets: s.settings.presetsList(),
 		CustomPrompt:  s.settings.getCustomPrompt(),
 		CardTools:     s.settings.cardTools(),
-		Shell:     s.shell,
-		KeyMasked: maskKey(s.currentKey()),
+		Shell:         s.shell,
+		KeyMasked:     maskKey(s.currentKey()),
 	}
 	for _, t := range s.tools {
 		st.Tools = append(st.Tools, uiTool{

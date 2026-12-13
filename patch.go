@@ -83,8 +83,8 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 			if err != nil {
 				return toolOutput{}, errf("read_failed", "%s: %v", s.relative(abs), err)
 			}
-			if len(before) > 8<<20 {
-				return toolOutput{}, errf("file_too_large", "%s is larger than 8 MiB", s.relative(abs))
+			if len(before) > maxTextBytes {
+				return toolOutput{}, errf("file_too_large", "%s is larger than %d MiB", s.relative(abs), maxTextBytes>>20)
 			}
 			if op.ExpectedSHA256 != "" {
 				got := sha256Hex(before)
@@ -241,6 +241,7 @@ func normalizeNewlines(s string) string {
 }
 
 var _ = filepath.Separator
+
 // introducesRedactedPlaceholder reports whether newText introduces any line
 // containing a redaction placeholder that was not already present in oldText.
 // This allows editing files that legitimately contain the literal (such as

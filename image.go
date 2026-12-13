@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -38,13 +37,8 @@ func sniffMediaType(head []byte) (mime string, isImage bool, ok bool) {
 	return "", false, false
 }
 
-func sniffImageType(head []byte) (string, bool) {
-	mime, isImage, ok := sniffMediaType(head)
-	return mime, ok && isImage
-}
-
 const (
-	maxImageBytes  = 8 << 20
+	maxTextBytes   = 8 << 20  // largest file the text reader will load into memory
 	maxMediaBytes  = 64 << 20 // temporary /blob/<token> download cap (video/PDF/large images)
 	maxImageBudget = 3 << 20  // keep the inline JSON-RPC payload sane
 )
@@ -86,5 +80,3 @@ func readMediaEntry(s *server, p string, size int64, mime string, isImage bool) 
 
 // mediaExtHint is used in tool descriptions so the model knows what media types are accepted.
 var mediaExtHint = strings.Join([]string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".pdf"}, ", ")
-
-var _ = filepath.Separator

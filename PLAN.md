@@ -42,7 +42,7 @@
 | 极简到 4～5 个工具（去掉 `job_start`/`job_cancel`） | 保留 `job_start` 是为了语义清晰（"这是长任务，不要等"）；它和 `shell_exec` 共用同一 job 表，成本几乎为零。 |
 | `agent_run/agent_poll/agent_stop` 薄封装 | 先不写。`omp` 本机起不来（Bun 版本不足），`pi`/`opencode`/`claude`/`codex` 都能用非交互 flag；先用 shell 验证，真被日志噪音/续聊烦到再加。 |
 | 每个后端写 ACP/RPC 适配器 | 同上，属于"用起来之后再优化"的层。 |
-| `fs_read` 改名 | 保留 `read_files`（支持 8 文件 + 行范围 + sha256），比单一 `fs_read` 更适合改代码前的读。 |
+| `fs_read` 改名 | 最终收敛为统一只读工具 `read`（单文件 `path` 或最多 8 项 `files`、行范围、sha256，并按魔数自动分流文本/图片/视频/PDF）。 |
 
 ## 已完成（v0.2）
 
@@ -55,7 +55,7 @@
 - [x] 路径沙箱：canonicalize + symlink 解析 + 多 root 白名单
 - [x] 控制文件保护：`secret.key`、审计日志不可被工具读写
 - [x] JSONL 审计日志（工具、脱敏参数、耗时、结果）
-- [x] 工具：`workspace_info` / `read_files` / `search_code` / `git_diff`
+- [x] 工具：`workspace_info` / `read` / `search_code` / `git_diff`
 - [x] 工具：`apply_patch`（多文件原子、CAS、create/append、快照）
 - [x] 工具：`rollback`（恢复到最近或指定快照）
 - [x] 工具：`shell_exec`（同步短命令，默认 15s / 最大 300s）

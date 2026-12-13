@@ -1,18 +1,34 @@
 {
   "profiles": [
     {
+      "name": "omp-qwen-a3b",
+      "backend": "omp",
+      "model": "office/group/qwen4-35b-a3b",
+      "description": "Qwen4-35B-A3B routing group via magpie (omp harness). 409k context, 128k max output, reasoning on. Cheapest reliable default for bulk edits, refactors and code review.",
+      "tags": ["cheap", "fast", "coding", "default"],
+      "command": ["omp", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
+    },
+    {
+      "name": "omp-deepseek-flash",
+      "backend": "omp",
+      "model": "office/auto/deepseek-v4.1-flash",
+      "description": "DeepSeek V4.1 Flash routing group via magpie (omp harness). 1M context, 393k max output, reasoning on. Use when a task needs a long context or a long output.",
+      "tags": ["cheap", "long-context", "coding"],
+      "command": ["omp", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
+    },
+    {
       "name": "pi-qwen-a3b",
       "backend": "pi",
       "model": "office/group/qwen4-35b-a3b",
-      "description": "Qwen4-35B-A3B routing group via magpie (pi harness). 409k context, 128k max output, reasoning on. Cheap and fast: default choice for bulk edits, refactors and quick reviews.",
-      "tags": ["cheap", "fast", "coding", "default"],
+      "description": "Qwen4-35B-A3B routing group via magpie (pi harness). Same model as omp-qwen-a3b; keep as fallback, no streaming stderr progress.",
+      "tags": ["cheap", "fast", "coding"],
       "command": ["pi", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
     },
     {
       "name": "pi-deepseek-flash",
       "backend": "pi",
       "model": "office/auto/deepseek-v4.1-flash",
-      "description": "DeepSeek V4.1 Flash routing group via magpie (pi harness). 1M context, 393k max output, reasoning on. Use when a task needs a long context or a long output; still cheap.",
+      "description": "DeepSeek V4.1 Flash routing group via magpie (pi harness). 1M context, 393k max output. Use when omp is unavailable and the task needs a long context.",
       "tags": ["cheap", "long-context", "coding"],
       "command": ["pi", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
     },
@@ -20,17 +36,17 @@
       "name": "oc-qwen-a3b",
       "backend": "opencode",
       "model": "office/group/qwen4-35b-a3b",
-      "description": "Qwen4-35B-A3B via OpenChamber/OpenCode. Same model as pi-qwen-a3b but the OpenCode harness, which streams structured JSON and exposes a resumable session id.",
-      "tags": ["coding", "structured-output", "session"],
-      "command": ["opencode", "run", "--model", "magpie/{model}", "--auto", "--format", "json", "{prompt}"]
+      "description": "Qwen4-35B-A3B via OpenChamber/OpenCode. Plain-text output; the harness drifts to the parent .git when started inside a nested worktree, so prefer omp profiles.",
+      "tags": ["coding", "session"],
+      "command": ["opencode", "run", "--model", "magpie/{model}", "--auto", "{prompt}"]
     },
     {
       "name": "oc-deepseek-flash",
       "backend": "opencode",
       "model": "office/auto/deepseek-v4.1-flash",
-      "description": "DeepSeek V4.1 Flash via OpenChamber/OpenCode. 1M context with structured JSON output; use for long-context tasks where machine-readable progress helps.",
-      "tags": ["long-context", "structured-output", "session"],
-      "command": ["opencode", "run", "--model", "magpie/{model}", "--auto", "--format", "json", "{prompt}"]
+      "description": "DeepSeek V4.1 Flash via OpenChamber/OpenCode. 1M context; same nested-worktree caveat as oc-qwen-a3b.",
+      "tags": ["long-context", "session"],
+      "command": ["opencode", "run", "--model", "magpie/{model}", "--auto", "{prompt}"]
     }
   ]
 }

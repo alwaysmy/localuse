@@ -174,7 +174,7 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 		{
 			Name:        "search_code",
 			Title:       "Search code",
-			Description: "Regex search across the workspace. Skips .git, node_modules, target, dist and .mcp-trash. Returns file:line matches with optional context.",
+			Description: "Regex search across the workspace. Skips .git, node_modules, target, dist, .mcp-trash and .worktree (pass path to search one explicitly). Returns file:line matches with optional context.",
 			ReadOnly:    true,
 			Schema: obj(map[string]any{
 				"pattern":        str("Go regular expression to search for"),
@@ -504,32 +504,60 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 	var b strings.Builder
 	var images []imageContent
 	budget := a.MaxBytes
+	var unread []string
+	failed := 0
+	okCount := 0
+	var firstErr error
 
-	for _, f := range a.Files {
+	// A bad entry must not sink the whole batch: one missing file should not
+	// cost the model the seven it could have read. Each failure is written in
+	// place and counted, and the tail of the response names what was skipped.
+	noteFailure := func(path string, err error) {
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+		line := fmt.Sprintf("--- %s: %s ---\n", path, err.Error())
+		b.WriteString(line)
+		if len(line) < budget {
+			budget -= len(line)
+		} else {
+			budget = 0
+		}
+	}
+
+	for i, f := range a.Files {
 		if budget <= 0 {
-			b.WriteString("... (output budget exhausted)\n")
+			for _, rest := range a.Files[i:] {
+				unread = append(unread, rest.Path)
+			}
 			break
 		}
 		p, err := s.resolvePathAt(base, f.Path)
 		if err != nil {
-			return toolOutput{}, err
+			noteFailure(f.Path, err)
+			continue
 		}
 		if isProtected(p, protected) {
-			return toolOutput{}, errf("protected_path", "%s is a control file and cannot be read", s.relative(p))
+			noteFailure(s.relative(p), errf("protected_path", "control file, cannot be read"))
+			continue
 		}
 		info, err := os.Stat(p)
 		if err != nil {
-			return toolOutput{}, errf("not_found", "%s: %v", s.relative(p), err)
+			noteFailure(s.relative(p), errf("not_found", "%v", err))
+			continue
 		}
 		if info.IsDir() {
-			return toolOutput{}, errf("is_a_directory", "%s is a directory; use workspace_info", s.relative(p))
+			noteFailure(s.relative(p), errf("is_a_directory", "directory; use workspace_info"))
+			continue
 		}
 
 		// Sniff magic bytes first so supported media (images, MP4/WebM, PDF)
 		// are handled automatically without hitting the 8 MiB text cap.
 		fh, openErr := os.Open(p)
 		if openErr != nil {
-			return toolOutput{}, errf("read_failed", "%s: %v", s.relative(p), openErr)
+			noteFailure(s.relative(p), errf("read_failed", "%v", openErr))
+			continue
 		}
 		head := make([]byte, 32)
 		n, _ := fh.Read(head)
@@ -538,10 +566,12 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 		if mime, isImage, isMedia := sniffMediaType(head[:n]); isMedia {
 			note, img, mediaErr := readMediaEntry(s, p, info.Size(), mime, isImage)
 			if mediaErr != nil {
-				return toolOutput{}, mediaErr
+				noteFailure(s.relative(p), mediaErr)
+				continue
 			}
 			b.WriteString(note)
 			b.WriteString("\n")
+			okCount++
 			if img != nil {
 				images = append(images, *img)
 			}
@@ -553,18 +583,20 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 			continue
 		}
 
-		if info.Size() > 8<<20 {
-			return toolOutput{}, errf("file_too_large", "%s is %d bytes; use line ranges or search_code", s.relative(p), info.Size())
+		if info.Size() > maxTextBytes {
+			noteFailure(s.relative(p), errf("file_too_large", "%d bytes; use line ranges or search_code", info.Size()))
+			continue
 		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
-			return toolOutput{}, errf("read_failed", "%s: %v", s.relative(p), err)
+			noteFailure(s.relative(p), errf("read_failed", "%v", err))
+			continue
 		}
 		text, decodeNote, decodeErr := decodeTextFile(raw)
 		if decodeErr != nil {
-			return toolOutput{}, errf("binary_file",
-				"%s looks like a binary file (%s); use shell_exec (for example Format-Hex or strings) to inspect it",
-				s.relative(p), binaryHeadNote(raw))
+			noteFailure(s.relative(p), errf("binary_file",
+				"looks binary (%s); use shell_exec (Format-Hex or strings) to inspect it", binaryHeadNote(raw)))
+			continue
 		}
 		sum := sha256.Sum256(raw)
 		digest := hex.EncodeToString(sum[:8])
@@ -579,7 +611,8 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 			end = total
 		}
 		if start > end {
-			return toolOutput{}, errf("invalid_range", "%s: start_line %d > end_line %d", s.relative(p), start, end)
+			noteFailure(s.relative(p), errf("invalid_range", "start_line %d > end_line %d (file has %d lines)", start, end, total))
+			continue
 		}
 		selected := strings.Join(lines[start-1:end], "\n")
 
@@ -587,14 +620,18 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 		if decodeNote != "" {
 			header = fmt.Sprintf("--- %s  L%d-%d/%d  sha256:%s  [%s] ---\n", s.relative(p), start, end, total, digest, decodeNote)
 		}
+		okCount++
 		b.WriteString(header)
 		if len(header) < budget {
 			budget -= len(header)
 		}
 		if len(selected) > budget {
-			selected = truncateUTF8(selected, budget)
-			b.WriteString(selected)
-			b.WriteString("\n... (truncated; request a smaller line range)\n")
+			kept := truncateUTF8(selected, budget)
+			b.WriteString(kept)
+			// Tell the model exactly where to resume instead of making it
+			// count bytes: the first line not fully returned.
+			resume := start + strings.Count(kept, "\n")
+			fmt.Fprintf(&b, "\n... (truncated at L%d; continue with start_line=%d) ...\n", resume, resume)
 			budget = 0
 		} else {
 			b.WriteString(selected)
@@ -603,6 +640,17 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 			}
 			budget -= len(selected)
 		}
+	}
+	if len(unread) > 0 {
+		fmt.Fprintf(&b, "... (budget exhausted; not read: %s)\n", strings.Join(unread, ", "))
+	}
+	if failed > 0 && okCount > 0 {
+		fmt.Fprintf(&b, "... (%d of %d entries failed; see the lines above)\n", failed, len(a.Files))
+	}
+	if okCount == 0 && firstErr != nil {
+		// Nothing could be read at all, so this really is a failed call; letting
+		// it surface as a normal result would hide the error from the client.
+		return toolOutput{}, firstErr
 	}
 	return toolOutput{Text: b.String(), Images: images}, nil
 }

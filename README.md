@@ -49,17 +49,16 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
   so key names, operators and quotes survive and the output stays valid JSON.
   `apply_patch` already refuses to write a *new* `[REDACTED]` back to disk.
 
-## Tools (14, or 13 without Everything)
+## Tools (13, or 12 without Everything)
 
 | Tool | Hints | Purpose |
 |---|---|---|
 | `workspace_info` | read-only | tree + git status + diff stat |
-| `read_files` | read-only | up to 8 files / line ranges, returns `sha256:<16hex>` per file |
+| `read` | read-only | one file (`path`) or up to 8 (`files`) with line ranges, returns `sha256:<16hex>`; sniffs magic bytes and returns images as MCP image blocks, video/PDF via a one-shot `download_url` |
 | `search_code` | read-only | regex, glob, context, hit cap |
 | `git_diff` | read-only | working tree / staged / base ref |
 | `list_models` | read-only | configured model profiles with capability descriptions |
 | `find_files` | read-only | whole-machine filename search via the local Everything index (only when `-everything-url` resolves) |
-| `read_image` | read-only | PNG/JPEG/GIF/WebP inside a workspace returned as an MCP image block |
 | `apply_patch` | destructive | atomic multi-file edit, CAS via `expected_sha256`, create/append |
 | `rollback` | destructive | restore the latest (or named) snapshot |
 | `shell_exec` | destructive, open-world | run a command, wait briefly, hand back a `job_id` if still running |
@@ -211,7 +210,7 @@ directory walk. It is read-only, so clients that honour hints do not ask for
 confirmation.
 
 It does **not** widen what the file tools can open: the results carry absolute paths,
-and `read_files` still refuses anything outside a configured root. The intended flow is
+and `read` still refuses anything outside a configured root. The intended flow is
 "find with `find_files`, then read with `shell_exec` or add that directory as a root".
 
 Everything's HTTP server is a separate service with its own exposure. On this machine
