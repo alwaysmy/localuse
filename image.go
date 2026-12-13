@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 // imageContent is one MCP image block. Gemini web currently drops image blocks
@@ -48,22 +49,34 @@ func readMediaEntry(s *server, p string, size int64, mime string, isImage bool) 
 		return "", nil, errf("file_too_large", "%s is %d bytes; the media limit is %d", s.relative(p), size, maxMediaBytes)
 	}
 
+	mediaCfg := defaultMediaConfig()
+	if s.settings != nil {
+		mediaCfg = s.settings.getMedia()
+	}
+	ttl := time.Duration(mediaCfg.BlobTTLSec) * time.Second
+	maxUses := mediaCfg.BlobMaxUses
+	inlineBudget := int64(mediaCfg.InlineImageKiB) << 10
+	dlWord := "download"
+	if maxUses != 1 {
+		dlWord = "downloads"
+	}
+
 	var blobURL string
 	if s.blobs != nil {
-		if pub := s.publicBaseURL(); pub != "" {
-			tok := s.blobs.issue(p, mime, defaultBlobTTL, defaultBlobMaxUses)
+		if pub := s.blobBaseURL(); pub != "" {
+			tok := s.blobs.issue(p, mime, ttl, maxUses)
 			blobURL = pub + "/blob/" + tok
 		}
 	}
 
-	if isImage && size <= maxImageBudget {
+	if isImage && inlineBudget > 0 && size <= inlineBudget {
 		raw, readErr := os.ReadFile(p)
 		if readErr != nil {
 			return "", nil, errf("read_failed", "%s: %v", s.relative(p), readErr)
 		}
 		note := fmt.Sprintf("--- %s (%s, %d bytes) returned as an image block. ---", s.relative(p), mime, len(raw))
 		if blobURL != "" {
-			note += fmt.Sprintf("\ndownload_url: %s (valid %ds, %d download)", blobURL, int(defaultBlobTTL.Seconds()), defaultBlobMaxUses)
+			note += fmt.Sprintf("\ndownload_url: %s (valid %ds, %d %s)", blobURL, mediaCfg.BlobTTLSec, maxUses, dlWord)
 		}
 		img := &imageContent{Data: base64.StdEncoding.EncodeToString(raw), MimeType: mime}
 		return note, img, nil
@@ -73,8 +86,8 @@ func readMediaEntry(s *server, p string, size int64, mime string, isImage bool) 
 		return "", nil, errf("file_too_large",
 			"%s (%s, %d bytes) cannot be inlined and no public tunnel URL is active for temporary download", s.relative(p), mime, size)
 	}
-	note := fmt.Sprintf("--- %s (%s, %d bytes) ready for temporary download. ---\ndownload_url: %s (valid %ds, %d download)",
-		s.relative(p), mime, size, blobURL, int(defaultBlobTTL.Seconds()), defaultBlobMaxUses)
+	note := fmt.Sprintf("--- %s (%s, %d bytes) ready for temporary download. ---\ndownload_url: %s (valid %ds, %d %s)",
+		s.relative(p), mime, size, blobURL, mediaCfg.BlobTTLSec, maxUses, dlWord)
 	return note, nil, nil
 }
 

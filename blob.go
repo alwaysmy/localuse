@@ -121,15 +121,44 @@ func (s *server) recordPublicHost(r *http.Request) {
 }
 
 func (s *server) publicBaseURL() string {
-	if s.ui != nil && s.ui.tunnels != nil {
-		if st := s.ui.tunnels.Status(); st.Enabled && st.PublicURL != "" {
-			return strings.TrimSuffix(st.PublicURL, "/")
+	mode := "tailscale"
+	var customURL string
+	if s.settings != nil {
+		netCfg := s.settings.getNetwork()
+		mode = netCfg.PublicMode
+		customURL = netCfg.CustomPublicURL
+	}
+	switch mode {
+	case "local":
+		return ""
+	case "custom":
+		if customURL != "" {
+			return strings.TrimSuffix(customURL, "/")
+		}
+		s.publicMu.RLock()
+		base := s.lastPublicURL
+		s.publicMu.RUnlock()
+		return base
+	default:
+		if s.ui != nil && s.ui.tunnels != nil {
+			if st := s.ui.tunnels.Status(); st.Enabled && st.PublicURL != "" {
+				return strings.TrimSuffix(st.PublicURL, "/")
+			}
+		}
+		s.publicMu.RLock()
+		base := s.lastPublicURL
+		s.publicMu.RUnlock()
+		return base
+	}
+}
+
+func (s *server) blobBaseURL() string {
+	if s.settings != nil {
+		if u := strings.TrimSuffix(s.settings.getMedia().BlobPublicURL, "/"); u != "" {
+			return u
 		}
 	}
-	s.publicMu.RLock()
-	base := s.lastPublicURL
-	s.publicMu.RUnlock()
-	return base
+	return s.publicBaseURL()
 }
 
 func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {

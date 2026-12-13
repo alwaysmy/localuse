@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,6 +60,64 @@ var builtinPromptPresets = []promptPreset{
 	},
 }
 
+type networkConfig struct {
+	PublicMode      string `json:"public_mode"`
+	CustomPublicURL string `json:"custom_public_url,omitempty"`
+}
+
+type mediaConfig struct {
+	BlobPublicURL  string `json:"blob_public_url,omitempty"`
+	BlobTTLSec     int    `json:"blob_ttl_sec"`
+	BlobMaxUses    int    `json:"blob_max_uses"`
+	InlineImageKiB int    `json:"inline_image_kib"`
+}
+
+func defaultNetworkConfig() networkConfig {
+	return networkConfig{PublicMode: "tailscale"}
+}
+
+func defaultMediaConfig() mediaConfig {
+	return mediaConfig{
+		BlobTTLSec:     int(defaultBlobTTL.Seconds()),
+		BlobMaxUses:    defaultBlobMaxUses,
+		InlineImageKiB: maxImageBudget >> 10,
+	}
+}
+
+func normalizeNetworkConfig(c networkConfig) networkConfig {
+	switch strings.ToLower(strings.TrimSpace(c.PublicMode)) {
+	case "custom", "local", "tailscale":
+		c.PublicMode = strings.ToLower(strings.TrimSpace(c.PublicMode))
+	default:
+		c.PublicMode = "tailscale"
+	}
+	c.CustomPublicURL = strings.TrimRight(strings.TrimSpace(c.CustomPublicURL), "/")
+	return c
+}
+
+func normalizeMediaConfig(c mediaConfig) mediaConfig {
+	c.BlobPublicURL = strings.TrimRight(strings.TrimSpace(c.BlobPublicURL), "/")
+	if c.BlobTTLSec < 15 {
+		c.BlobTTLSec = int(defaultBlobTTL.Seconds())
+	}
+	if c.BlobTTLSec > 600 {
+		c.BlobTTLSec = 600
+	}
+	if c.BlobMaxUses < 1 {
+		c.BlobMaxUses = defaultBlobMaxUses
+	}
+	if c.BlobMaxUses > 5 {
+		c.BlobMaxUses = 5
+	}
+	if c.InlineImageKiB < 0 {
+		c.InlineImageKiB = 0
+	}
+	if c.InlineImageKiB > 8192 {
+		c.InlineImageKiB = 8192
+	}
+	return c
+}
+
 // runtimeSettings are the operator switches the local console can flip live.
 // They are persisted to a JSON file so a restart does not undo them.
 type runtimeSettings struct {
@@ -65,6 +125,8 @@ type runtimeSettings struct {
 	cards        map[string]bool // tool names that should advertise destructiveHint
 	presets      map[string]bool // enabled preset prompt IDs
 	customPrompt string
+	network      networkConfig
+	media        mediaConfig
 	file         string
 
 	// redactOutput masks credential-shaped strings in tool results before they
@@ -83,6 +145,8 @@ func newRuntimeSettings(file string) *runtimeSettings {
 	return &runtimeSettings{
 		cards:   map[string]bool{},
 		presets: presets,
+		network: defaultNetworkConfig(),
+		media:   defaultMediaConfig(),
 		file:    file,
 	}
 }
@@ -93,6 +157,8 @@ type settingsDocument struct {
 	RedactOutput  *bool           `json:"redact_output,omitempty"`
 	PromptPresets map[string]bool `json:"prompt_presets,omitempty"`
 	CustomPrompt  string          `json:"custom_prompt,omitempty"`
+	Network       *networkConfig  `json:"network,omitempty"`
+	Media         *mediaConfig    `json:"media,omitempty"`
 }
 
 // loadSettings reads the persisted switches, falling back to the given seed when
@@ -139,6 +205,12 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 	if doc.RedactOutput != nil {
 		rs.redactOutput.Store(*doc.RedactOutput)
 	}
+	if doc.Network != nil {
+		rs.network = normalizeNetworkConfig(*doc.Network)
+	}
+	if doc.Media != nil {
+		rs.media = normalizeMediaConfig(*doc.Media)
+	}
 	return rs, nil
 }
 
@@ -161,6 +233,8 @@ func (rs *runtimeSettings) save() error {
 		presetsCopy[k] = v
 	}
 	custom := rs.customPrompt
+	netCfg := rs.network
+	mediaCfg := rs.media
 	rs.mu.RUnlock()
 
 	doc := settingsDocument{
@@ -169,6 +243,8 @@ func (rs *runtimeSettings) save() error {
 		RedactOutput:  boolPtr(rs.redactOutput.Load()),
 		PromptPresets: presetsCopy,
 		CustomPrompt:  custom,
+		Network:       &netCfg,
+		Media:         &mediaCfg,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -330,6 +406,77 @@ func (rs *runtimeSettings) heredocEnabled() bool {
 
 func (rs *runtimeSettings) setHeredoc(on bool) error {
 	return rs.setPresets(map[string]bool{"heredoc": on})
+}
+
+func validateOptionalHTTPURL(raw, field string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s must be a valid http:// or https:// URL", field)
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) getNetwork() networkConfig {
+	if rs == nil {
+		return defaultNetworkConfig()
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return rs.network
+}
+
+func (rs *runtimeSettings) setNetwork(c networkConfig) error {
+	if rs == nil {
+		return nil
+	}
+	c = normalizeNetworkConfig(c)
+	if err := validateOptionalHTTPURL(c.CustomPublicURL, "custom_public_url"); err != nil {
+		return err
+	}
+	rs.mu.Lock()
+	prev := rs.network
+	rs.network = c
+	rs.mu.Unlock()
+	if err := rs.save(); err != nil {
+		rs.mu.Lock()
+		rs.network = prev
+		rs.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) getMedia() mediaConfig {
+	if rs == nil {
+		return defaultMediaConfig()
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return rs.media
+}
+
+func (rs *runtimeSettings) setMedia(c mediaConfig) error {
+	if rs == nil {
+		return nil
+	}
+	c = normalizeMediaConfig(c)
+	if err := validateOptionalHTTPURL(c.BlobPublicURL, "blob_public_url"); err != nil {
+		return err
+	}
+	rs.mu.Lock()
+	prev := rs.media
+	rs.media = c
+	rs.mu.Unlock()
+	if err := rs.save(); err != nil {
+		rs.mu.Lock()
+		rs.media = prev
+		rs.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // extraInstructions returns the concatenated enabled preset instructions plus

@@ -74,10 +74,14 @@ type uiState struct {
 	Profiles       []string         `json:"profiles"`
 	ProfileDetails []uiProfile      `json:"profile_details"`
 	Magpie         *uiMagpieSummary `json:"magpie,omitempty"`
-	Settings       map[string]bool  `json:"settings"`
-	PromptPresets  []uiPromptPreset `json:"prompt_presets"`
-	CustomPrompt   string           `json:"custom_prompt"`
-	CardTools      []string         `json:"card_tools"`
+	Settings           map[string]bool  `json:"settings"`
+	PromptPresets      []uiPromptPreset `json:"prompt_presets"`
+	CustomPrompt       string           `json:"custom_prompt"`
+	Network            networkConfig    `json:"network"`
+	Media              mediaConfig      `json:"media"`
+	EffectivePublicURL string           `json:"effective_public_url"`
+	EffectiveBlobURL   string           `json:"effective_blob_url"`
+	CardTools          []string         `json:"card_tools"`
 }
 
 type uiTool struct {
@@ -110,9 +114,13 @@ func (u *localUI) state() uiState {
 			"heredoc_hint":  s.settings != nil && s.settings.heredocEnabled(),
 			"redact_output": s.settings == nil || s.settings.redactEnabled(),
 		},
-		PromptPresets: s.settings.presetsList(),
-		CustomPrompt:  s.settings.getCustomPrompt(),
-		CardTools:     s.settings.cardTools(),
+		PromptPresets:      s.settings.presetsList(),
+		CustomPrompt:       s.settings.getCustomPrompt(),
+		Network:            s.settings.getNetwork(),
+		Media:              s.settings.getMedia(),
+		EffectivePublicURL: s.publicBaseURL(),
+		EffectiveBlobURL:   s.blobBaseURL(),
+		CardTools:          s.settings.cardTools(),
 		Shell:         s.shell,
 		KeyMasked:     maskKey(s.currentKey()),
 	}
@@ -358,6 +366,8 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		RedactOutput  *bool            `json:"redact_output"`
 		PromptPresets *map[string]bool `json:"prompt_presets"`
 		CustomPrompt  *string          `json:"custom_prompt"`
+		Network       *networkConfig   `json:"network"`
+		Media         *mediaConfig     `json:"media"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
@@ -389,6 +399,18 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RedactOutput != nil {
 		if err := u.server.settings.setRedact(*req.RedactOutput); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.Network != nil {
+		if err := u.server.settings.setNetwork(*req.Network); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.Media != nil {
+		if err := u.server.settings.setMedia(*req.Media); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -472,10 +494,8 @@ func (u *localUI) handleEndpoint(w http.ResponseWriter, r *http.Request) {
 	key := u.server.currentKey()
 	local := fmt.Sprintf("http://%s/mcp/%s", u.listenAddr, key)
 	public := ""
-	if u.tunnels != nil {
-		if st := u.tunnels.Status(); st.Enabled && st.PublicURL != "" {
-			public = st.PublicURL + "/mcp/" + key
-		}
+	if pub := u.server.publicBaseURL(); pub != "" {
+		public = pub + "/mcp/" + key
 	}
 	writeJSON(w, map[string]any{"local": local, "public": public})
 }

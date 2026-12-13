@@ -25,6 +25,14 @@
       "command": ["codex", "exec", "--ephemeral", "--full-auto", "-m", "{model}", "-c", "model_reasoning_effort=low", "{prompt}"]
     },
     {
+      "name": "codex-astra-6.3-high",
+      "backend": "codex",
+      "model": "gpt-6.3-astra",
+      "description": "GPT-6.3 Astra (high reasoning) via OpenAI Codex CLI + magpie. Deep reasoning non-interactive coding agent.",
+      "tags": ["coding", "codex", "astra", "reasoning"],
+      "command": ["codex", "exec", "--ephemeral", "--full-auto", "-m", "{model}", "-c", "model_reasoning_effort=high", "{prompt}"]
+    },
+    {
       "name": "pi-qwen-a3b",
       "backend": "pi",
       "model": "office/group/qwen4-35b-a3b",

@@ -19,6 +19,11 @@ const uiPageHTML = `<!doctype html>
     --fg:#111827; --fg-muted:#6b7280; --fg-faint:#9ca3af;
     --accent:#111827; --accent-hover:#374151; --accent-fg:#ffffff; --accent-soft:#f3f4f6;
     --blue:#2563eb; --blue-soft:#eff6ff;
+    --switch-on:#111827; --switch-knob:#ffffff;
+    --omp-bg:#eef2ff; --omp-fg:#4338ca; --omp-bd:#c7d2fe;
+    --codex-bg:#ecfdf5; --codex-fg:#047857; --codex-bd:#a7f3d0;
+    --pi-bg:#fef3c7; --pi-fg:#b45309; --pi-bd:#fde68a;
+    --oc-bg:#f3e8ff; --oc-fg:#7e22ce; --oc-bd:#e9d5ff;
     --danger:#dc2626; --danger-soft:#fef2f2;
     --ok:#16a34a; --ok-soft:#f0fdf4; --ok-line:#bbf7d0;
     --warn:#d97706; --warn-soft:#fffbeb;
@@ -34,6 +39,11 @@ const uiPageHTML = `<!doctype html>
       --fg:#e7eaf0; --fg-muted:#9aa4b2; --fg-faint:#6d7684;
       --accent:#e7eaf0; --accent-hover:#ffffff; --accent-fg:#0f1117; --accent-soft:#232834;
       --blue:#3b82f6; --blue-soft:#172554;
+      --switch-on:#3b82f6; --switch-knob:#ffffff;
+      --omp-bg:#1e1b4b; --omp-fg:#a5b4fc; --omp-bd:#312e81;
+      --codex-bg:#064e3b; --codex-fg:#6ee7b7; --codex-bd:#065f46;
+      --pi-bg:#451a03; --pi-fg:#fcd34d; --pi-bd:#78350f;
+      --oc-bg:#3b0764; --oc-fg:#d8b4fe; --oc-bd:#581c87;
       --danger:#f87171; --danger-soft:#2c1618;
       --ok:#4ade80; --ok-soft:#12291a; --ok-line:#1f4d2e;
       --warn:#fbbf24; --warn-soft:#2b2112;
@@ -47,6 +57,11 @@ const uiPageHTML = `<!doctype html>
       --fg:#e7eaf0; --fg-muted:#9aa4b2; --fg-faint:#6d7684;
       --accent:#e7eaf0; --accent-hover:#ffffff; --accent-fg:#0f1117; --accent-soft:#232834;
       --blue:#3b82f6; --blue-soft:#172554;
+      --switch-on:#3b82f6; --switch-knob:#ffffff;
+      --omp-bg:#1e1b4b; --omp-fg:#a5b4fc; --omp-bd:#312e81;
+      --codex-bg:#064e3b; --codex-fg:#6ee7b7; --codex-bd:#065f46;
+      --pi-bg:#451a03; --pi-fg:#fcd34d; --pi-bd:#78350f;
+      --oc-bg:#3b0764; --oc-fg:#d8b4fe; --oc-bd:#581c87;
       --danger:#f87171; --danger-soft:#2c1618;
       --ok:#4ade80; --ok-soft:#12291a; --ok-line:#1f4d2e;
       --warn:#fbbf24; --warn-soft:#2b2112;
@@ -113,15 +128,11 @@ const uiPageHTML = `<!doctype html>
   .agent-info{display:flex;align-items:center;gap:12px;min-width:0}
   .agent-badge{width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;
                font-family:var(--mono);font-size:11.5px;font-weight:700;flex:none;border:1px solid var(--line)}
-  .bg-omp{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
-  .bg-codex{background:#ecfdf5;color:#047857;border-color:#a7f3d0}
-  .bg-pi{background:#fef3c7;color:#b45309;border-color:#fde68a}
-  .bg-opencode{background:#f3e8ff;color:#7e22ce;border-color:#e9d5ff}
+  .bg-omp{background:var(--omp-bg);color:var(--omp-fg);border-color:var(--omp-bd)}
+  .bg-codex{background:var(--codex-bg);color:var(--codex-fg);border-color:var(--codex-bd)}
+  .bg-pi{background:var(--pi-bg);color:var(--pi-fg);border-color:var(--pi-bd)}
+  .bg-opencode{background:var(--oc-bg);color:var(--oc-fg);border-color:var(--oc-bd)}
   .bg-default{background:var(--well);color:var(--fg-muted)}
-  :root[data-theme="dark"] .bg-omp{background:#1e1b4b;color:#a5b4fc;border-color:#312e81}
-  :root[data-theme="dark"] .bg-codex{background:#064e3b;color:#6ee7b7;border-color:#065f46}
-  :root[data-theme="dark"] .bg-pi{background:#451a03;color:#fcd34d;border-color:#78350f}
-  :root[data-theme="dark"] .bg-opencode{background:#3b0764;color:#d8b4fe;border-color:#581c87}
 
   .agent-meta{min-width:0;display:flex;flex-direction:column;gap:2px}
   .agent-title-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -200,26 +211,28 @@ const uiPageHTML = `<!doctype html>
   .btn-primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
   .btn-danger{background:var(--danger-soft);border-color:transparent;color:var(--danger)}
   .btn-danger:hover{background:var(--danger);color:#fff}
+  .btn-icon{width:32px;height:32px;padding:0;justify-content:center;color:var(--fg-muted)}
+  .btn-icon:hover{color:var(--fg)}
+  .btn-icon svg{width:16px;height:16px;display:block}
   .btn:disabled{opacity:.45;cursor:default}
 
-  /* ---- Switch (Magpie black/dark pill style) ---- */
+  /* ---- Switch (theme-aware high-contrast track & knob) ---- */
   .switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none;min-width:0}
   .switch input{position:absolute;opacity:0;width:0;height:0}
   .switch .track{position:relative;flex:none;width:36px;height:20px;border-radius:999px;background:var(--line-strong);transition:background .15s}
   .switch .track::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
-                        background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .15s}
-  .switch input:checked+.track{background:var(--accent)}
+                        background:var(--switch-knob);box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .15s}
+  .switch input:checked+.track{background:var(--switch-on)}
   .switch input:checked+.track::after{transform:translateX(16px)}
-  :root[data-theme="dark"] .switch input:checked+.track::after{background:#0f1117}
   .switch-text{display:flex;flex-direction:column;line-height:1.35}
   .switch-title{font-size:13.5px;font-weight:600}
   .switch-desc{font-size:12px;color:var(--fg-muted)}
 
   /* ---- Forms ---- */
-  input[type=text],textarea,select{font:inherit;font-size:13px;padding:7px 11px;border-radius:8px;
+  input[type=text],input[type=number],textarea,select{font:inherit;font-size:13px;padding:7px 11px;border-radius:8px;
                    border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);min-width:0}
-  input[type=text]:focus,textarea:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-soft)}
-  input[type=text]::placeholder,textarea::placeholder{color:var(--fg-faint)}
+  input[type=text]:focus,input[type=number]:focus,textarea:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-soft)}
+  input[type=text]::placeholder,input[type=number]::placeholder,textarea::placeholder{color:var(--fg-faint)}
   textarea{width:100%;resize:vertical;line-height:1.45;font-family:var(--mono);font-size:12.5px}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .field{display:flex;flex-direction:column;gap:5px}
@@ -290,7 +303,6 @@ const uiPageHTML = `<!doctype html>
         <span class="dot" id="dot"></span>
         <span id="sidebar-status">运行中</span>
       </div>
-      <button class="btn btn-sm" id="btn-theme" style="justify-content:center" title="Theme: auto" aria-label="Theme">Auto</button>
     </div>
   </aside>
 
@@ -298,12 +310,13 @@ const uiPageHTML = `<!doctype html>
     <header class="topbar">
       <div class="crumb"><span id="crumb-group">使用</span> / <strong id="crumb-title">Agent 与模型</strong></div>
       <div class="topbar-actions">
-        <label class="switch" title="通过 Tailscale Funnel 发布到公网">
+        <label class="switch" id="funnel-wrap" title="通过 Tailscale Funnel 发布到公网">
           <input type="checkbox" id="funnel-toggle">
           <span class="track"></span>
           <span class="muted" id="funnel-label">公网访问</span>
         </label>
         <button class="btn btn-sm" id="btn-copy">复制 MCP 地址</button>
+        <button class="btn btn-ghost btn-icon" id="btn-theme" title="主题：跟随系统" aria-label="切换主题"></button>
       </div>
     </header>
 
@@ -311,7 +324,7 @@ const uiPageHTML = `<!doctype html>
       <!-- ===== VIEW: AGENTS & MODELS ===== -->
       <section class="view active" id="view-agents">
         <p class="page-intro">
-          这里管理本机 CLI Agent 及其<strong>默认模型</strong>；主 Agent 调用 <code>job_start</code> 时，也可以直接传入 <code>model</code> 参数，动态调用 Magpie 网关里的任意模型。
+          这里管理本机 CLI Agent 及其<strong>默认模型</strong>；主 Agent 调用 <code>shell</code> 时，也可以直接传入 <code>model</code> 参数，动态调用 Magpie 网关里的任意模型。
         </p>
         <div class="toolbar">
           <div class="row">
@@ -363,6 +376,58 @@ const uiPageHTML = `<!doctype html>
               <summary>查看 Tailscale 原始诊断输出</summary>
               <pre id="tunnel-raw" style="margin:10px 0 0;padding:10px 12px;border-radius:8px;background:var(--well);border:1px solid var(--line);font-family:var(--mono);font-size:12px;overflow:auto;white-space:pre-wrap"></pre>
             </details>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>MCP 网络与公网接入通道</h2><span class="toast" id="net-msg"></span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:12px">
+            <div class="row">
+              <div class="field" style="width:260px">
+                <label for="net-mode">公网接入方式</label>
+                <select id="net-mode">
+                  <option value="tailscale">Tailscale Funnel（自动托管）</option>
+                  <option value="custom">自定义公网入口（Cloudflare Tunnel / 反代）</option>
+                  <option value="local">仅本机（禁用公网地址）</option>
+                </select>
+              </div>
+              <div class="field" id="net-custom-wrap" style="flex:1;min-width:260px">
+                <label for="net-custom-url">自定义公网根地址</label>
+                <input type="text" id="net-custom-url" placeholder="https://mcp.example.com" style="font-family:var(--mono)">
+              </div>
+            </div>
+            <div class="muted" id="net-mode-hint">选择自定义入口时，请将 Cloudflare Tunnel / ngrok / Nginx 反向代理到本机监听地址，再填入公网根 URL（不含 /mcp/...）。</div>
+            <div class="row">
+              <button class="btn btn-primary btn-sm" id="btn-save-network">保存网络配置</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>大文件与图片通道（/blob）</h2><span class="toast" id="media-msg"></span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:12px">
+            <div class="field">
+              <label for="media-blob-url">独立下载通道根地址（可选）</label>
+              <input type="text" id="media-blob-url" placeholder="留空则默认复用上方 MCP 公网入口（例如 https://blob.example.com）" style="font-family:var(--mono)">
+            </div>
+            <div class="row">
+              <div class="field" style="width:170px">
+                <label for="media-ttl">临时链接有效期（秒）</label>
+                <input type="number" id="media-ttl" min="15" max="600" step="5" value="60">
+              </div>
+              <div class="field" style="width:170px">
+                <label for="media-uses">单链接最大下载次数</label>
+                <input type="number" id="media-uses" min="1" max="5" step="1" value="1">
+              </div>
+              <div class="field" style="width:200px">
+                <label for="media-inline">图片内联阈值（KiB，0=全走链接）</label>
+                <input type="number" id="media-inline" min="0" max="8192" step="256" value="3072">
+              </div>
+            </div>
+            <div class="muted">大于内联阈值的图片以及 MP4 / WebM / PDF 文件会签发一次性 /blob 临时下载链接，立即生效无需重启。</div>
+            <div class="row">
+              <button class="btn btn-primary btn-sm" id="btn-save-media">保存媒体通道配置</button>
+            </div>
           </div>
         </section>
 
@@ -553,6 +618,11 @@ function switchView(name) {
 }
 
 var THEMES = ['auto', 'light', 'dark'];
+var THEME_ICONS = {
+  auto:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+  light: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
+  dark:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+};
 function currentTheme() {
   try {
     var t = localStorage.getItem('ui-theme');
@@ -568,8 +638,10 @@ function applyTheme(t) {
     try { localStorage.setItem('ui-theme', t); } catch (e) {}
   }
   var btn = $('btn-theme');
-  btn.textContent = t === 'auto' ? '主题：跟随系统' : (t === 'light' ? '主题：浅色' : '主题：深色');
-  btn.title = 'Theme: ' + t + ' (click to change)';
+  var label = t === 'auto' ? '主题：跟随系统' : (t === 'light' ? '主题：浅色' : '主题：深色');
+  btn.innerHTML = THEME_ICONS[t] || THEME_ICONS.auto;
+  btn.title = label + '（点击切换）';
+  btn.setAttribute('aria-label', label);
 }
 function cycleTheme() {
   var i = THEMES.indexOf(currentTheme());
@@ -631,13 +703,20 @@ function render(s) {
   $('nav-cnt-jobs').textContent = runningJobs > 0 ? String(runningJobs) : '';
 
   var tunnel = s.tunnel;
-  var published = !!(tunnel && tunnel.enabled);
+  var net = s.network || { public_mode: 'tailscale', custom_public_url: '' };
+  var media = s.media || { blob_public_url: '', blob_ttl_sec: 60, blob_max_uses: 1, inline_image_kib: 3072 };
+  var funnelOn = !!(tunnel && tunnel.enabled);
+  var effPub = s.effective_public_url || '';
+  var modeLabel = net.public_mode === 'custom' ? '自定义公网入口' : (net.public_mode === 'local' ? '仅本机' : 'Tailscale Funnel');
+  var hasPublic = !!effPub;
+
   $('dot').className = 'dot';
-  $('sidebar-status').textContent = published ? '运行中 · 已发布公网' : '运行中 · 仅本机';
-  $('funnel-toggle').checked = published;
-  $('funnel-label').textContent = published ? '公网：已开启' : '公网：已关闭';
-  $('tunnel-badge').textContent = published ? '已发布到公网' : '未发布（仅本机）';
-  $('tunnel-badge').className = 'badge ' + (published ? 'badge-on' : 'badge-off');
+  $('sidebar-status').textContent = hasPublic ? ('运行中 · ' + (net.public_mode === 'custom' ? '自定义公网' : '已发布公网')) : '运行中 · 仅本机';
+  $('funnel-toggle').checked = funnelOn;
+  $('funnel-label').textContent = funnelOn ? 'Funnel：已开启' : 'Funnel：已关闭';
+  $('funnel-wrap').style.display = net.public_mode === 'tailscale' ? '' : 'none';
+  $('tunnel-badge').textContent = hasPublic ? ('已生效 · ' + modeLabel) : ('未发布 · ' + modeLabel);
+  $('tunnel-badge').className = 'badge ' + (hasPublic ? 'badge-on' : 'badge-off');
 
   var mb = $('magpie-badge');
   if (s.magpie && s.magpie.connected) {
@@ -648,7 +727,7 @@ function render(s) {
     mb.className = 'badge badge-off';
   }
 
-  renderConnection(s, tunnel, published);
+  renderConnection(s, tunnel, net, media);
   $('key-masked').textContent = s.key_masked || '—';
   renderAgents(s.profile_details || []);
   renderWorkspaces(s.workspaces || []);
@@ -663,16 +742,42 @@ function render(s) {
   if (cpEl && !window._customPromptDirty && document.activeElement !== cpEl) {
     cpEl.value = s.custom_prompt || '';
   }
+  if (!window._netDirty && document.activeElement !== $('net-mode') && document.activeElement !== $('net-custom-url')) {
+    $('net-mode').value = net.public_mode || 'tailscale';
+    $('net-custom-url').value = net.custom_public_url || '';
+    syncNetModeUI();
+  }
+  if (!window._mediaDirty && document.activeElement !== $('media-blob-url') && document.activeElement !== $('media-ttl') && document.activeElement !== $('media-uses') && document.activeElement !== $('media-inline')) {
+    $('media-blob-url').value = media.blob_public_url || '';
+    $('media-ttl').value = String(media.blob_ttl_sec || 60);
+    $('media-uses').value = String(media.blob_max_uses || 1);
+    $('media-inline').value = String(media.inline_image_kib !== undefined ? media.inline_image_kib : 3072);
+  }
 }
 
-function renderConnection(s, tunnel, published) {
+function syncNetModeUI() {
+  var m = $('net-mode').value;
+  $('net-custom-wrap').style.display = (m === 'custom') ? '' : 'none';
+  if (m === 'tailscale') {
+    $('net-mode-hint').textContent = '由本机自动托管 Tailscale Funnel，可通过顶部开关随时启停公网转发。';
+  } else if (m === 'custom') {
+    $('net-mode-hint').textContent = '将 Cloudflare Tunnel / ngrok / Nginx 等反向代理指向本机监听地址后，在此填入公网根 URL（不含 /mcp/...）。';
+  } else {
+    $('net-mode-hint').textContent = '仅在本机回环地址提供服务，不会向外暴露公网 MCP 或 /blob 链接。';
+  }
+}
+
+function renderConnection(s, tunnel, net, media) {
   var dl = $('kv-connection');
   dl.replaceChildren();
+  var effPub = s.effective_public_url || '';
+  var effBlob = s.effective_blob_url || '';
+  var modeLabel = net.public_mode === 'custom' ? 'custom（自定义通道）' : (net.public_mode === 'local' ? 'local（仅本机）' : 'tailscale-funnel');
   var rows = [
     ['本机监听', 'http://' + (s.listen_addr || '127.0.0.1:8787')],
-    ['隧道方式', tunnel ? tunnel.provider : 'disabled'],
-    ['公网地址', published && tunnel.public_url ? tunnel.public_url : '未发布'],
-    ['转发目标', published ? 'HTTPS 443 → http://' + (s.listen_addr || '127.0.0.1:8787') : '—']
+    ['接入模式', modeLabel],
+    ['MCP 公网入口', effPub || '未启用（使用本机地址）'],
+    ['媒体 /blob 通道', effBlob ? (effBlob + '/blob/<token>' + (media.blob_public_url ? '（独立通道）' : '（复用 MCP 入口）')) : '未启用公网下载']
   ];
   rows.forEach(function (r) {
     dl.appendChild(el('dt', r[0]));
@@ -1174,6 +1279,34 @@ $('btn-clear-prompt').onclick = function () {
   window._customPromptDirty = false;
   $('opt-custom-prompt').value = '';
   postSettings({ custom_prompt: '' }, 'prompt-msg', '已清空');
+};
+$('net-mode').onchange = function () {
+  window._netDirty = true;
+  syncNetModeUI();
+};
+$('net-custom-url').oninput = function () { window._netDirty = true; };
+$('btn-save-network').onclick = function () {
+  window._netDirty = false;
+  postSettings({
+    network: {
+      public_mode: $('net-mode').value,
+      custom_public_url: $('net-custom-url').value.trim()
+    }
+  }, 'net-msg', '网络配置已保存并立即生效');
+};
+['media-blob-url', 'media-ttl', 'media-uses', 'media-inline'].forEach(function (id) {
+  $(id).oninput = function () { window._mediaDirty = true; };
+});
+$('btn-save-media').onclick = function () {
+  window._mediaDirty = false;
+  postSettings({
+    media: {
+      blob_public_url: $('media-blob-url').value.trim(),
+      blob_ttl_sec: parseInt($('media-ttl').value, 10) || 60,
+      blob_max_uses: parseInt($('media-uses').value, 10) || 1,
+      inline_image_kib: Math.max(0, parseInt($('media-inline').value, 10) || 0)
+    }
+  }, 'media-msg', '媒体通道配置已保存并立即生效');
 };
 $('btn-cancel-all').onclick = function () {
   fetch('/ui/api/jobs/cancel-all', { method: 'POST', headers: UI_HEADERS })
