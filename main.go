@@ -268,9 +268,19 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/mcp/", s.handleMCP)
 	mux.HandleFunc("/blob/", s.handleBlob)
+	mux.HandleFunc("/favicon.ico", s.handleIcon("image/x-icon", func() []byte { ensureIcons(); return iconICO32 }))
+	mux.HandleFunc("/icon.png", s.handleIcon("image/png", func() []byte { ensureIcons(); return iconPNG128 }))
+	mux.HandleFunc("/apple-touch-icon.png", s.handleIcon("image/png", func() []byte { ensureIcons(); return iconPNG128 }))
+	mux.HandleFunc("/icon.svg", s.handleIcon("image/svg+xml", func() []byte { return []byte(serverIconSVG) }))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
-			http.Redirect(w, r, "/ui", http.StatusFound)
+			if isLoopbackRequest(r) {
+				http.Redirect(w, r, "/ui", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			_, _ = w.Write([]byte(publicRootHTML))
 			return
 		}
 		http.NotFound(w, r)
@@ -591,7 +601,12 @@ func (s *server) dispatchCtx(parent context.Context, req rpcRequest) *rpcRespons
 			"capabilities": map[string]any{
 				"tools": map[string]any{"listChanged": false},
 			},
-			"serverInfo":   map[string]any{"name": serverName, "version": serverVersion},
+			"serverInfo": map[string]any{
+				"name":    serverName,
+				"title":   "Web2local",
+				"version": serverVersion,
+				"icons":   s.serverIcons(),
+			},
 			"instructions": s.instructions(),
 		}}
 
