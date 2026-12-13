@@ -161,18 +161,22 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 	}
 
 	var written []string
+	afterHashes := make(map[string]string, len(plan))
 	for i, p := range plan {
 		if err := atomicWrite(p.abs, p.after); err != nil {
 			_, _, _ = s.restoreSnapshot(snap)
 			return toolOutput{}, errf("write_failed", "%s: %v (all edits rolled back)", s.relative(p.abs), err)
 		}
+		h := sha256Hex(p.after)
+		afterHashes[p.abs] = h
 		action := "edited"
 		if !p.existed {
 			action = "created"
 		}
-		written = append(written, fmt.Sprintf("%s %s (%+d bytes, %d total, sha256:%s)", action, s.relative(p.abs), len(p.after)-len(p.before), len(p.after), sha256Hex(p.after)[:16]))
+		written = append(written, fmt.Sprintf("%s %s (%+d bytes, %d total, sha256:%s)", action, s.relative(p.abs), len(p.after)-len(p.before), len(p.after), h[:16]))
 		_ = i
 	}
+	_ = s.updateSnapshotAfterHashes(snap, afterHashes)
 
 	return toolOutput{Text: fmt.Sprintf("snapshot: %s\n%s", snap.ID, strings.Join(written, "\n"))}, nil
 }
@@ -180,21 +184,26 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {
 		SnapshotID string `json:"snapshot_id"`
+		Force      bool   `json:"force"`
 	}
 	_ = json.Unmarshal(args, &a)
+
+	snapID := strings.TrimSpace(a.SnapshotID)
+	if snapID == "" || snapID == "last" {
+		return toolOutput{}, errf("invalid_args", "snapshot_id is required; pass the exact snapshot id returned by apply_patch")
+	}
 
 	s.patchMu.Lock()
 	defer s.patchMu.Unlock()
 
-	var snap *snapshotManifest
-	var err error
-	if strings.TrimSpace(a.SnapshotID) == "" || a.SnapshotID == "last" {
-		snap, err = s.latestSnapshot()
-	} else {
-		snap, err = s.loadSnapshot(a.SnapshotID)
-	}
+	snap, err := s.loadSnapshot(snapID)
 	if err != nil {
 		return toolOutput{}, errf("snapshot_not_found", "%v", err)
+	}
+	if !a.Force {
+		if modified := verifySnapshotBeforeRestore(snap); len(modified) > 0 {
+			return toolOutput{}, errf("rollback_conflict", "file(s) modified after snapshot %s: %s (inspect changes first or retry with force=true)", snap.ID, strings.Join(modified, ", "))
+		}
 	}
 
 	restored, removed, err := s.restoreSnapshot(snap)

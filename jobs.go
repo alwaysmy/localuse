@@ -111,6 +111,7 @@ func filteredEnv() []string {
 
 type job struct {
 	ID        string    `json:"id"`
+	Workspace string    `json:"workspace,omitempty"`
 	Command   string    `json:"command"`
 	Cwd       string    `json:"cwd"`
 	Shell     string    `json:"shell"`
@@ -402,6 +403,9 @@ func (j *job) snapshot() map[string]any {
 		"out_path":   j.OutPath,
 		"err_path":   j.ErrPath,
 	}
+	if j.Workspace != "" {
+		payload["workspace"] = j.Workspace
+	}
 	if !j.EndedAt.IsZero() {
 		payload["exit_code"] = j.ExitCode
 		payload["ended_at"] = j.EndedAt.Format(time.RFC3339)
@@ -487,10 +491,229 @@ func jobResult(j *job, budget int) toolOutput {
 	return toolOutput{Text: text}
 }
 
-// shellJobLifetime is the hard cap on a job started through shell_exec. The
-// caller's timeout_ms only controls how long the tool call waits before
-// returning the job_id; the process itself keeps running up to this cap.
+// shellJobLifetime is the hard cap on a job started through shell when
+// timeout_ms is not specified. The caller's wait_ms only controls how long
+// the tool call waits before returning the job_id; the process itself keeps
+// running up to this cap.
 const shellJobLifetime = 30 * time.Minute
+
+// resolveJobWorkspaceCwd resolves workspace + cwd for shell jobs. When multiple
+// workspaces are configured and workspace is omitted, an absolute cwd inside
+// one of them infers that workspace; otherwise it returns workspace_required
+// with the candidate names so commands never silently run in the wrong project.
+func (s *server) resolveJobWorkspaceCwd(workspace, cwd string) (wsName, absCwd string, err error) {
+	ws := strings.TrimSpace(workspace)
+	cwd = strings.TrimSpace(cwd)
+
+	if ws != "" {
+		base, baseErr := s.baseRoot(ws)
+		if baseErr != nil {
+			return "", "", baseErr
+		}
+		if cwd == "" {
+			return ws, base, nil
+		}
+		resolved, rerr := s.resolvePathAt(base, cwd)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		if !hasPathPrefix(resolved, base) {
+			return "", "", errf("invalid_path", "cwd %q must stay inside workspace %q", cwd, ws)
+		}
+		return ws, resolved, nil
+	}
+
+	if s.workspaces != nil {
+		list := s.workspaces.list()
+		if len(list) > 1 {
+			if cwd != "" && filepath.IsAbs(cwd) {
+				resolved, rerr := s.resolvePath(cwd)
+				if rerr != nil {
+					return "", "", rerr
+				}
+				for _, e := range list {
+					if hasPathPrefix(resolved, e.Path) {
+						return e.Name, resolved, nil
+					}
+				}
+			}
+			names := make([]string, 0, len(list))
+			for _, e := range list {
+				names = append(names, e.Name)
+			}
+			return "", "", errf("workspace_required", "multiple workspaces configured (%s); specify the workspace parameter", strings.Join(names, ", "))
+		}
+		if len(list) == 1 {
+			ws = list[0].Name
+		}
+	}
+
+	base := s.defaultRoot()
+	if cwd == "" {
+		return ws, base, nil
+	}
+	resolved, rerr := s.resolvePathAt(base, cwd)
+	if rerr != nil {
+		return "", "", rerr
+	}
+	return ws, resolved, nil
+}
+
+// handleShell is the unified command and background-job/agent-profile runner.
+func handleShell(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
+	var a struct {
+		Workspace   string `json:"workspace"`
+		Cwd         string `json:"cwd"`
+		Command     string `json:"command"`
+		Shell       string `json:"shell"`
+		Profile     string `json:"profile"`
+		Prompt      string `json:"prompt"`
+		Model       string `json:"model"`
+		Background  bool   `json:"background"`
+		WaitMS      *int   `json:"wait_ms"`
+		TimeoutMS   int    `json:"timeout_ms"`
+		Interactive bool   `json:"interactive"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
+	}
+	if strings.TrimSpace(a.Shell) != "" {
+		return toolOutput{}, errf("invalid_args", "shell is configured server-side (-shell); the shell parameter is not accepted")
+	}
+	if s.jobs == nil {
+		return toolOutput{}, errf("jobs_unavailable", "job manager is not initialized")
+	}
+
+	wsName, absCwd, cwdErr := s.resolveJobWorkspaceCwd(a.Workspace, a.Cwd)
+	if cwdErr != nil {
+		return toolOutput{}, cwdErr
+	}
+
+	profileName := strings.TrimSpace(a.Profile)
+	commandText := strings.TrimSpace(a.Command)
+	if profileName == "" && commandText == "" {
+		return toolOutput{}, errf("invalid_args", "command or profile is required")
+	}
+	if profileName != "" && commandText != "" {
+		return toolOutput{}, errf("invalid_args", "provide either profile or command, not both")
+	}
+
+	lifetime := shellJobLifetime
+	if a.TimeoutMS > 0 {
+		ms := a.TimeoutMS
+		if ms > 3600000 {
+			ms = 3600000
+		}
+		lifetime = time.Duration(ms) * time.Millisecond
+	}
+
+	// Determine wait window:
+	// - background=true => 0 (immediate async)
+	// - profile mode without explicit wait_ms => 0 (agents are long-running)
+	// - command mode without explicit wait_ms => 15000ms
+	waitMS := 15000
+	if profileName != "" {
+		waitMS = 0
+	}
+	if a.WaitMS != nil {
+		waitMS = *a.WaitMS
+	}
+	if a.Background || waitMS < 0 {
+		waitMS = 0
+	}
+	if waitMS > 300000 {
+		waitMS = 300000
+	}
+
+	var j *job
+	var err error
+	if profileName != "" {
+		if strings.TrimSpace(a.Prompt) == "" {
+			return toolOutput{}, errf("invalid_args", "prompt is required when profile is set")
+		}
+		prof, ok := s.profileByName(profileName)
+		if !ok {
+			return toolOutput{}, errf("profile_not_found", "unknown profile %q; use list_models to see available profiles", profileName)
+		}
+		if !prof.isEnabled() {
+			return toolOutput{}, errf("profile_disabled", "profile %q is disabled in the console", profileName)
+		}
+		modelOverride := strings.TrimSpace(a.Model)
+		effModel := prof.Model
+		if modelOverride != "" {
+			effModel = modelOverride
+		}
+		argv, argvErr := prof.BuildArgvWithModel(a.Prompt, modelOverride)
+		if argvErr != nil {
+			return toolOutput{}, errf("invalid_profile", "profile %q: %v", profileName, argvErr)
+		}
+		if err := s.checkCommandAllowedInCwd(strings.Join(prof.Command, " "), absCwd); err != nil {
+			return toolOutput{}, err
+		}
+		j, err = s.jobs.startArgv(s, argv, absCwd, lifetime, a.Interactive, profileName)
+		if err != nil {
+			return toolOutput{}, errf("exec_failed", "%v", err)
+		}
+		j.mu.Lock()
+		j.Workspace = wsName
+		j.mu.Unlock()
+		s.auditJobStart(profileName, effModel, j.ID)
+	} else {
+		if err := s.checkCommandAllowedInCwd(commandText, absCwd); err != nil {
+			return toolOutput{}, err
+		}
+		j, err = s.jobs.start(s, commandText, absCwd, s.shell, lifetime, a.Interactive)
+		if err != nil {
+			return toolOutput{}, errf("exec_failed", "%v", err)
+		}
+		j.mu.Lock()
+		j.Workspace = wsName
+		j.mu.Unlock()
+	}
+
+	if waitMS == 0 {
+		meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
+		return toolOutput{Text: "job started; poll with job_query\n" + string(meta)}, nil
+	}
+
+	timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-j.done:
+		return jobResult(j, 8192), nil
+	case <-timer.C:
+		pending := jobResult(j, 4096)
+		pending.Text += fmt.Sprintf("\n[job still running] job_id=%s; poll with job_query (offset-based) or stop it with job_control(action=\"cancel\")", j.ID)
+		return pending, nil
+	case <-ctx.Done():
+		pending := jobResult(j, 4096)
+		pending.Text += fmt.Sprintf("\n[request ended] job_id=%s is still running; poll with job_query", j.ID)
+		return pending, nil
+	}
+}
+
+// handleJobControl unifies stdin writing (action="input") and cancellation
+// (action="cancel") for a running background job.
+func handleJobControl(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
+	var a struct {
+		JobID         string `json:"job_id"`
+		Action        string `json:"action"`
+		Input         string `json:"input"`
+		AppendNewline *bool  `json:"append_newline"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
+	}
+	action := strings.ToLower(strings.TrimSpace(a.Action))
+	switch action {
+	case "input":
+		return handleJobSendInput(ctx, s, args)
+	case "cancel":
+		return handleJobCancel(ctx, s, args)
+	default:
+		return toolOutput{}, errf("invalid_args", "action must be \"input\" or \"cancel\"")
+	}
+}
 
 func handleShellExec(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {

@@ -11,14 +11,19 @@ Exits non-zero if any check fails.
 [CmdletBinding()]
 param(
     [int]$Port = 0,
-    [switch]$KeepArtifacts
+    [switch]$KeepArtifacts,
+    [string]$Exe = ""
 )
 
 $ErrorActionPreference = "Stop"
 $projectDir = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $projectDir "workbench-mcp.exe"
-if (-not (Test-Path $exe)) {
-    $exe = Join-Path $projectDir "localuse.exe"
+if ($Exe) {
+    $exe = $Exe
+} else {
+    $exe = Join-Path $projectDir "workbench-mcp.exe"
+    if (-not (Test-Path $exe)) {
+        $exe = Join-Path $projectDir "localuse.exe"
+    }
 }
 if (-not (Test-Path $exe)) {
     Write-Host "building..."
@@ -122,14 +127,14 @@ try {
     }
     Check "read tools are readOnlyHint=true" {
         foreach ($t in (Rpc "tools/list" $null 4).result.tools) {
-            if ($t.name -in @("workspace_info", "read", "search_code", "git_diff", "job_query", "list_models")) {
+            if ($t.name -in @("workspace_info", "read", "search_code", "find_files", "job_query", "list_models")) {
                 Assert ($t.annotations.readOnlyHint -eq $true) "$($t.name) not read-only"
             }
         }
     }
 
     Check "workspace_info lists the file" {
-        $t = Call "workspace_info" @{ depth = 2 }
+        $t = Call "workspace_info" @{}
         Assert ($t -match "hello\.txt") "hello.txt missing"
     }
     Check "read returns content and sha256" {
@@ -144,9 +149,11 @@ try {
     Check "apply_patch edits then rollback restores" {
         $r = Call "apply_patch" @{ edits = @(@{ path = "hello.txt"; old_text = "beta"; new_text = "gamma" }) }
         Assert ($r -match "edited") "patch failed: $r"
+        $snapId = [regex]::Match($r, "snapshot:\s*(\S+)").Groups[1].Value
+        Assert ($snapId) "no snapshot id in: $r"
         $after = Call "read" @{ files = @(@{ path = "hello.txt" }) }
         Assert ($after -match "gamma") "edit not applied"
-        $null = Call "rollback" @{}
+        $null = Call "rollback" @{ snapshot_id = $snapId }
         $back = Call "read" @{ files = @(@{ path = "hello.txt" }) }
         Assert ($back -match "beta") "rollback did not restore"
     }
@@ -164,21 +171,21 @@ try {
         Assert ($r.result.content[0].text -match "protected_path|path_outside_root") "key file readable"
     }
     Check "dangerous command is denied" {
-        $r = Rpc "tools/call" @{ name = "shell_exec"; arguments = @{ command = "format D: /y" } } 14
+        $r = Rpc "tools/call" @{ name = "shell"; arguments = @{ command = "format D: /y" } } 14
         Assert ($r.result.content[0].text -match "command_denied") "not denied"
     }
 
-    Check "shell_exec runs and captures stdout" {
-        $t = Call "shell_exec" @{ command = 'Write-Output "selftest-ok"'; timeout_ms = 15000 } 15
+    Check "shell runs and captures stdout" {
+        $t = Call "shell" @{ command = 'Write-Output "selftest-ok"'; wait_ms = 15000 } 15
         Assert ($t -match "selftest-ok") "no output: $t"
     }
-    Check "shell_exec returns a job id instead of blocking" {
-        $t = Call "shell_exec" @{ command = 'Start-Sleep -Seconds 6; Write-Output "late-ok"'; timeout_ms = 1500 } 16
+    Check "shell returns a job id instead of blocking" {
+        $t = Call "shell" @{ command = 'Start-Sleep -Seconds 6; Write-Output "late-ok"'; wait_ms = 1500 } 16
         Assert ($t -match "job-[0-9-]+") "no job id"
         Assert ($t -match "still running") "expected still-running notice"
     }
     Check "background job finishes and can be polled by offset" {
-        $start = Call "job_start" @{ command = 'Write-Output "bg-ok"' } 17
+        $start = Call "shell" @{ command = 'Write-Output "bg-ok"'; background = $true } 17
         $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
         Assert ($jobId) "no job id in: $start"
         $state = $null
@@ -191,11 +198,11 @@ try {
         Assert ($state -match "bg-ok") "output missing"
         Assert ($state -match "next_offset") "offset missing"
     }
-    Check "job_cancel kills the process tree" {
+    Check "job_control cancel kills the process tree" {
         # Track this job's own child PIDs: unrelated node.exe processes (editors,
         # other agents) are always running on this machine and must not be counted.
         $baseline = @(Get-Process node -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-        $start = Call "job_start" @{ command = 'node -e "setInterval(()=>{},1000)"' } 19
+        $start = Call "shell" @{ command = 'node -e "setInterval(()=>{},1000)"'; background = $true } 19
         $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
         Assert ($jobId) "no job id in: $start"
         $child = @()
@@ -206,7 +213,7 @@ try {
             if ($child.Count -gt 0) { break }
         }
         if ($child.Count -eq 0) { throw "node child never started" }
-        $null = Call "job_cancel" @{ job_id = $jobId } 20
+        $null = Call "job_control" @{ job_id = $jobId; action = "cancel" } 20
         $alive = @()
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 300
@@ -217,16 +224,16 @@ try {
     }
     Check "native tool output is decoded to UTF-8" {
         # cmd.exe emits CP936 on a Chinese Windows; the server must return UTF-8.
-        $t = Call "shell_exec" @{ command = 'cmd /d /s /c "echo 编码测试"'; timeout_ms = 20000 } 23
+        $t = Call "shell" @{ command = 'cmd /d /s /c "echo 编码测试"'; wait_ms = 20000 } 23
         Assert ($t -match "编码测试") "GBK output was not decoded: $t"
     }
     Check "non-interactive stdin is already at EOF (adb-style hang)" {
-        $t = Call "shell_exec" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "eof=$($null -eq $l)"'; timeout_ms = 15000 } 24
+        $t = Call "shell" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "eof=$($null -eq $l)"'; wait_ms = 15000 } 24
         Assert ($t -match "eof=True") "stdin was not at EOF: $t"
     }
     Check "exited child does not block on inherited handles" {
         # Start-Process leaves a detached process behind; the call must still end.
-        $t = Call "shell_exec" @{ command = "Start-Process -FilePath node -ArgumentList '-e','setInterval(()=>{},1000)' -WindowStyle Hidden; Write-Output spawned"; timeout_ms = 20000 } 25
+        $t = Call "shell" @{ command = "Start-Process -FilePath node -ArgumentList '-e','setInterval(()=>{},1000)' -WindowStyle Hidden; Write-Output spawned"; wait_ms = 20000 } 25
         Assert ($t -match "spawned") "call did not return after child exit: $t"
         Start-Sleep -Milliseconds 500
         & taskkill /F /IM node.exe 2>$null | Out-Null
@@ -246,11 +253,11 @@ try {
         Assert ($r[0].id -eq 31) "wrong response id: $($r[0].id)"
         Assert ($null -eq $r[0].error) "notification produced an error: $($r[0].error.message)"
     }
-    Check "job_input defaults append_newline to true" {
-        $start = Call "job_start" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "got=$l"'; interactive = $true } 32
+    Check "job_control input defaults append_newline to true" {
+        $start = Call "shell" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "got=$l"'; background = $true; interactive = $true } 32
         $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
         Start-Sleep -Milliseconds 800
-        $null = Call "job_input" @{ job_id = $jobId; input = "abc" } 33
+        $null = Call "job_control" @{ job_id = $jobId; action = "input"; input = "abc" } 33
         $state = $null
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 300
@@ -260,7 +267,7 @@ try {
         Assert ($state -match "got=abc") "input without a trailing newline did not reach the child: $state"
     }
     Check "job_query keeps stderr independent of stdout" {
-        $start = Call "job_start" @{ command = 'Write-Output "o"; [Console]::Error.WriteLine("e"); Start-Sleep -Milliseconds 300' } 35
+        $start = Call "shell" @{ command = 'Write-Output "o"; [Console]::Error.WriteLine("e"); Start-Sleep -Milliseconds 300'; background = $true } 35
         $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 300
@@ -341,9 +348,9 @@ try {
             -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
         $tools = (Rpc "tools/list" $null 66).result.tools
         $patch = $tools | Where-Object { $_.name -eq "apply_patch" }
-        $shell = $tools | Where-Object { $_.name -eq "shell_exec" }
+        $shell = $tools | Where-Object { $_.name -eq "shell" }
         Assert ($patch.annotations.destructiveHint -eq $true) "apply_patch should now advertise a card"
-        Assert ($shell.annotations.destructiveHint -eq $false) "shell_exec must stay card-free"
+        Assert ($shell.annotations.destructiveHint -eq $false) "shell must stay card-free"
         $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
             -Body ([System.Text.Encoding]::UTF8.GetBytes('{"approval_cards":[]}')) `
             -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
@@ -402,12 +409,12 @@ try {
     Check "irrecoverable git commands are denied, safe forms allowed" {
         foreach ($cmd in @("git reset --hard HEAD~1", "git clean -fdx", "git push --force origin main",
                            "git branch -D gone", "git stash drop", "git restore src/x.go")) {
-            $r = Rpc "tools/call" @{ name = "shell_exec"; arguments = @{ command = $cmd } } 70
+            $r = Rpc "tools/call" @{ name = "shell"; arguments = @{ command = $cmd } } 70
             Assert ($r.result.content[0].text -match "command_denied") "$cmd was not denied"
         }
         foreach ($cmd in @("git status", "git push --force-with-lease", "git restore --staged src/x.go",
                            "git branch -d merged", "git log --oneline -1")) {
-            $r = Rpc "tools/call" @{ name = "shell_exec"; arguments = @{ command = $cmd } } 71
+            $r = Rpc "tools/call" @{ name = "shell"; arguments = @{ command = $cmd } } 71
             Assert ($r.result.content[0].text -notmatch "command_denied") "$cmd was wrongly denied"
         }
     }
@@ -431,7 +438,7 @@ try {
             -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
     }
     Check "jobs can be cancelled from the console" {
-        $start = Call "job_start" @{ command = 'Start-Sleep -Seconds 90' } 80
+        $start = Call "shell" @{ command = 'Start-Sleep -Seconds 90'; background = $true } 80
         $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
         Assert ($jobId) "no job id"
         $body = '{"id":"' + $jobId + '"}'
@@ -445,7 +452,7 @@ try {
     Check "stop-all terminates every running job" {
         $ids = @()
         foreach ($i in 1..2) {
-            $s = Call "job_start" @{ command = 'Start-Sleep -Seconds 90' } (82 + $i)
+            $s = Call "shell" @{ command = 'Start-Sleep -Seconds 90'; background = $true } (82 + $i)
             $ids += [regex]::Match($s, "job-\d{8}-\d{6}-\d+").Value
         }
         $r = Invoke-RestMethod -Uri "$base/ui/api/jobs/cancel-all" -Method Post `
@@ -454,7 +461,7 @@ try {
         Assert ($r.stopped -ge 2) "expected at least 2 stopped, got $($r.stopped)"
     }
     Check "job_query grep keeps only matching lines" {
-        $start = Call "job_start" @{ command = 'Write-Output "build ok"; Write-Output "error: boom"; Write-Output "warning: meh"' } 85
+        $start = Call "shell" @{ command = 'Write-Output "build ok"; Write-Output "error: boom"; Write-Output "warning: meh"'; background = $true } 85
         $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
         for ($i = 0; $i -lt 20; $i++) {
             Start-Sleep -Milliseconds 300
@@ -502,7 +509,7 @@ try {
     }
     Check "audit log recorded calls" {
         $log = Get-Content (Join-Path $runtime "audit.jsonl") -Raw -ErrorAction SilentlyContinue
-        Assert ($log -match '"tool":"shell_exec"') "shell_exec not audited"
+        Assert ($log -match '"tool":"shell"') "shell not audited"
         Assert ($log -match '"tool":"apply_patch"') "apply_patch not audited"
     }
     Check "health is loopback only" {

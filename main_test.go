@@ -86,9 +86,11 @@ func TestApplyPatchAndRollback(t *testing.T) {
 			{"path": "b.txt", "new_text": "new file\n", "create": true},
 		},
 	})
-	if _, err := handleApplyPatch(context.Background(), s, createArgs); err != nil {
+	patchOut, err := handleApplyPatch(context.Background(), s, createArgs)
+	if err != nil {
 		t.Fatalf("apply_patch: %v", err)
 	}
+	snapID := strings.TrimSpace(strings.TrimPrefix(strings.Split(patchOut.Text, "\n")[0], "snapshot:"))
 	got, _ := os.ReadFile(file)
 	if string(got) != "alpha\ngamma\n" {
 		t.Fatalf("unexpected content: %q", got)
@@ -97,7 +99,8 @@ func TestApplyPatchAndRollback(t *testing.T) {
 		t.Fatalf("expected b.txt to be created: %q %v", b, err)
 	}
 
-	if _, err := handleRollback(context.Background(), s, json.RawMessage(`{}`)); err != nil {
+	rbArgs, _ := json.Marshal(map[string]any{"snapshot_id": snapID})
+	if _, err := handleRollback(context.Background(), s, rbArgs); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
 	got, _ = os.ReadFile(file)
@@ -755,9 +758,11 @@ func TestPatchAndRollbackAcrossWorkspaces(t *testing.T) {
 		"workspace": patchWS,
 		"edits":     []map[string]any{{"path": "new.txt", "new_text": "hello\n", "create": true}},
 	})
-	if _, err := handleApplyPatch(context.Background(), s, args); err != nil {
+	patchOut, err := handleApplyPatch(context.Background(), s, args)
+	if err != nil {
 		t.Fatalf("patch in workspace b: %v", err)
 	}
+	snapID := strings.TrimSpace(strings.TrimPrefix(strings.Split(patchOut.Text, "\n")[0], "snapshot:"))
 	if _, err := os.Stat(filepath.Join(b, "new.txt")); err != nil {
 		t.Fatal("file was not created in workspace b")
 	}
@@ -766,7 +771,8 @@ func TestPatchAndRollbackAcrossWorkspaces(t *testing.T) {
 	}
 
 	// rollback must find the snapshot even though it lives in b's .mcp-trash
-	if _, err := handleRollback(context.Background(), s, json.RawMessage(`{}`)); err != nil {
+	rbArgs, _ := json.Marshal(map[string]any{"snapshot_id": snapID})
+	if _, err := handleRollback(context.Background(), s, rbArgs); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(b, "new.txt")); !os.IsNotExist(err) {

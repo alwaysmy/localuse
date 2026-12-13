@@ -39,7 +39,7 @@ var builtinPromptPresets = []promptPreset{
 		ID:          "prefer_omp",
 		Title:       "Prefer omp subagent",
 		Description: "Instruct the model to prioritize omp profiles over pi/opencode when delegating local subagent tasks.",
-		Instruction: "\n- When delegating tasks to a local subagent via job_start(profile=...), prefer omp profiles over pi or opencode unless the user specifies otherwise.",
+		Instruction: "\n- When delegating tasks to a local subagent via shell(profile=...), prefer omp profiles over pi or opencode unless the user specifies otherwise.",
 		DefaultOn:   false,
 	},
 	{
