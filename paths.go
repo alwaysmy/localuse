@@ -23,18 +23,45 @@ func errf(code, format string, args ...any) *toolError {
 	return &toolError{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// resolvePath is resolvePathAt against the default workspace, kept for tests and
-// for call sites that have no workspace argument of their own.
+// resolvePath is for callers that must infer the workspace of an absolute
+// path; relative paths still resolve against the default workspace.
 func (s *server) resolvePath(p string) (string, error) {
-	return s.resolvePathAt(s.defaultRoot(), p)
+	return s.resolvePathInRoots(s.defaultRoot(), p, s.currentRoots())
 }
 
-// resolvePathAt canonicalises p relative to base and verifies the result stays
-// inside one of the configured workspaces. The deepest existing ancestor is
-// resolved through symlinks, then the remaining (not yet existing) components
-// are appended, so a symlinked parent cannot be used to escape when creating a
-// new file.
+func (s *server) externalPathsAllowed() bool {
+	return s != nil && s.settings != nil && s.settings.allowExternalPathsEnabled()
+}
+
+// resolvePathAt limits one tool call to the selected root. A more specific
+// configured workspace nested inside that root is selected explicitly.
+// When allow_external_paths is enabled in /ui, explicit absolute paths outside
+// configured workspaces are permitted (control files remain protected).
 func (s *server) resolvePathAt(base, p string) (string, error) {
+	if strings.TrimSpace(base) == "" {
+		base = s.defaultRoot()
+	}
+	roots := s.currentRoots()
+	real, err := s.resolvePathInRoots(base, p, roots)
+	if err != nil {
+		return "", err
+	}
+	root := innermostWorkspace(real, roots)
+	if root == "" {
+		if s.externalPathsAllowed() && filepath.IsAbs(p) {
+			return real, nil
+		}
+		return "", errf("path_outside_workspace", "path %q is outside the selected workspace", p)
+	}
+	if !sameWorkspacePath(base, root) {
+		return "", errf("path_outside_workspace", "path %q is outside the selected workspace", p)
+	}
+	return real, nil
+}
+
+// First resolve the deepest existing ancestor (including links) and then
+// reconstruct the remaining path before testing containment.
+func (s *server) resolvePathInRoots(base, p string, roots []string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errf("invalid_path", "path must not be empty")
 	}
@@ -82,13 +109,28 @@ func (s *server) resolvePathAt(base, p string) (string, error) {
 	}
 	real = filepath.Clean(real)
 
-	roots := s.currentRoots()
-	for _, root := range roots {
-		if hasPathPrefix(real, root) {
-			return real, nil
+	if innermostWorkspace(real, roots) != "" {
+		return real, nil
+	}
+	if s.externalPathsAllowed() && filepath.IsAbs(p) {
+		if isProtected(real, protectedPaths(s)) || hasProtectedSegment(real) {
+			return "", errf("path_protected", "path %q is a protected control file or .git directory", p)
 		}
+		return real, nil
 	}
 	return "", errf("path_outside_root", "path %q is outside the allowed workspaces %v", p, roots)
+}
+
+// hasProtectedSegment returns true if any path segment is ".git" or ".mcp-trash"
+// (case-insensitive), protecting Git metadata even outside configured workspaces.
+func hasProtectedSegment(p string) bool {
+	cleaned := filepath.Clean(p)
+	for _, seg := range strings.Split(filepath.ToSlash(cleaned), "/") {
+		if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".mcp-trash") {
+			return true
+		}
+	}
+	return false
 }
 
 // rejectSpecialPath refuses path syntaxes that bypass normal lexical checks:
@@ -133,9 +175,23 @@ func hasPathPrefix(p, root string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+func sameWorkspacePath(a, b string) bool {
+	return hasPathPrefix(a, b) && hasPathPrefix(b, a)
+}
+
+func innermostWorkspace(path string, roots []string) string {
+	best := ""
+	for _, root := range roots {
+		if len(root) > len(best) && hasPathPrefix(path, root) {
+			best = root
+		}
+	}
+	return best
+}
+
 func (s *server) relative(p string) string {
-	for _, root := range s.currentRoots() {
-		if rel, err := filepath.Rel(root, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if root := innermostWorkspace(p, s.currentRoots()); root != "" {
+		if rel, err := filepath.Rel(root, p); err == nil {
 			return filepath.ToSlash(rel)
 		}
 	}
@@ -147,14 +203,14 @@ func (s *server) relative(p string) string {
 func protectedPaths(s *server) []string {
 	candidates := []string{
 		filepath.Clean(s.keyPath),
+		filepath.Clean(s.clientsPath),
 		filepath.Clean(s.auditPath),
-		filepath.Clean(s.trashDir()),
 	}
 	if s.jobs != nil {
 		candidates = append(candidates, filepath.Clean(s.jobs.dir))
 	}
 	for _, root := range s.currentRoots() {
-		candidates = append(candidates, filepath.Join(root, ".git"))
+		candidates = append(candidates, filepath.Join(root, ".git"), s.trashDirFor(root))
 	}
 	if s.workspaces != nil && s.workspaces.file != "" {
 		candidates = append(candidates, filepath.Clean(s.workspaces.file))

@@ -341,7 +341,7 @@ const uiPageHTML = `<!doctype html>
 
       <!-- ===== VIEW: WORKSPACES ===== -->
       <section class="view" id="view-workspaces">
-        <p class="page-intro">配置允许 MCP 工具访问的本地目录边界，所有文件读写与补丁操作均限制在这些工作区内。</p>
+        <p class="page-intro">配置允许 MCP 工具访问的本地目录边界，以及 Agent 访问工作区外部文件与动态注册工作区的权限策略。</p>
         <section class="card">
           <div class="card-h"><h2>已配置工作区</h2><span class="toast" id="ws-msg"></span></div>
           <div class="card-b">
@@ -355,6 +355,27 @@ const uiPageHTML = `<!doctype html>
               <button class="btn" id="btn-ws-pick">选择文件夹…</button>
               <button class="btn btn-primary" id="btn-ws-add">添加工作区</button>
             </div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>工作区权限策略</h2><span class="toast" id="ws-policy-msg"></span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
+            <label class="switch">
+              <input type="checkbox" id="opt-allow-external">
+              <span class="track"></span>
+              <span class="switch-text">
+                <span class="switch-title">允许 Agent 访问工作区外部文件</span>
+                <span class="switch-desc">开启后，read / apply_patch / search_code / shell 可访问任意外部绝对路径；仍禁止访问 .runtime 控制文件、任意 .git 目录及删除工作区外文件。默认关闭。</span>
+              </span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="opt-allow-agent-add-ws">
+              <span class="track"></span>
+              <span class="switch-text">
+                <span class="switch-title">允许 Agent 自行添加工作区</span>
+                <span class="switch-desc">开启后，Agent 可通过 workspace_info(add_path=..., add_name=...) 动态注册新工作区并持久化到 workspaces.json。默认开启。</span>
+              </span>
+            </label>
           </div>
         </section>
       </section>
@@ -736,6 +757,12 @@ function render(s) {
 
   if (s.settings) {
     $('opt-redact').checked = s.settings.redact_output !== false;
+    if ($('opt-allow-external')) {
+      $('opt-allow-external').checked = !!s.settings.allow_external_paths;
+    }
+    if ($('opt-allow-agent-add-ws')) {
+      $('opt-allow-agent-add-ws').checked = s.settings.allow_agent_add_workspace !== false;
+    }
   }
   renderPromptPresets(s.prompt_presets || []);
   var cpEl = $('opt-custom-prompt');
@@ -1267,6 +1294,16 @@ $('btn-ws-pick').onclick = pickWorkspaceFolder;
 $('btn-ws-add').onclick = function () {
   wsAction('add', { name: $('ws-name').value.trim(), path: $('ws-path').value.trim() });
 };
+if ($('opt-allow-external')) {
+  $('opt-allow-external').onchange = function () {
+    postSettings({ allow_external_paths: $('opt-allow-external').checked }, 'ws-policy-msg', '已更新并立即生效');
+  };
+}
+if ($('opt-allow-agent-add-ws')) {
+  $('opt-allow-agent-add-ws').onchange = function () {
+    postSettings({ allow_agent_add_workspace: $('opt-allow-agent-add-ws').checked }, 'ws-policy-msg', '已更新并立即生效');
+  };
+}
 $('opt-redact').onchange = function () {
   postSettings({ redact_output: $('opt-redact').checked });
 };

@@ -72,17 +72,18 @@ func TestSkipDirIncludesWorktree(t *testing.T) {
 	}
 }
 
-func TestGitDiffRejectsEscapingAndCrossWorkspaceCwd(t *testing.T) {
+func TestShellRejectsEscapingAndCrossWorkspaceCwd(t *testing.T) {
 	s := newTestServer(t)
 	other := t.TempDir()
 	s.roots = append(s.roots, other)
 
 	for _, cwd := range []string{"..", other} {
 		args, _ := json.Marshal(map[string]any{
-			"cwd": cwd,
+			"command": "git diff",
+			"cwd":     cwd,
 		})
-		if _, err := handleGitDiff(context.Background(), s, args); err == nil {
-			t.Fatalf("expected git_diff with cwd %q to be rejected", cwd)
+		if _, err := handleShell(context.Background(), s, args); err == nil {
+			t.Fatalf("expected shell with cwd %q to be rejected", cwd)
 		}
 	}
 }

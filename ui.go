@@ -60,20 +60,20 @@ type uiMagpieSummary struct {
 }
 
 type uiState struct {
-	Name           string           `json:"name"`
-	Version        string           `json:"version"`
-	Uptime         string           `json:"uptime"`
-	ListenAddr     string           `json:"listen_addr"`
-	Roots          []string         `json:"roots"`
-	Workspaces     []workspaceEntry `json:"workspaces"`
-	Shell          string           `json:"shell"`
-	Tools          []uiTool         `json:"tools"`
-	KeyMasked      string           `json:"key_masked"`
-	Tunnel         *tunnelStatus    `json:"tunnel,omitempty"`
-	Jobs           []jobSummary     `json:"jobs"`
-	Profiles       []string         `json:"profiles"`
-	ProfileDetails []uiProfile      `json:"profile_details"`
-	Magpie         *uiMagpieSummary `json:"magpie,omitempty"`
+	Name               string           `json:"name"`
+	Version            string           `json:"version"`
+	Uptime             string           `json:"uptime"`
+	ListenAddr         string           `json:"listen_addr"`
+	Roots              []string         `json:"roots"`
+	Workspaces         []workspaceEntry `json:"workspaces"`
+	Shell              string           `json:"shell"`
+	Tools              []uiTool         `json:"tools"`
+	KeyMasked          string           `json:"key_masked"`
+	Tunnel             *tunnelStatus    `json:"tunnel,omitempty"`
+	Jobs               []jobSummary     `json:"jobs"`
+	Profiles           []string         `json:"profiles"`
+	ProfileDetails     []uiProfile      `json:"profile_details"`
+	Magpie             *uiMagpieSummary `json:"magpie,omitempty"`
 	Settings           map[string]bool  `json:"settings"`
 	PromptPresets      []uiPromptPreset `json:"prompt_presets"`
 	CustomPrompt       string           `json:"custom_prompt"`
@@ -111,8 +111,10 @@ func (u *localUI) state() uiState {
 		Roots:      s.currentRoots(),
 		Workspaces: s.workspaces.list(),
 		Settings: map[string]bool{
-			"heredoc_hint":  s.settings != nil && s.settings.heredocEnabled(),
-			"redact_output": s.settings == nil || s.settings.redactEnabled(),
+			"heredoc_hint":              s.settings != nil && s.settings.heredocEnabled(),
+			"redact_output":             s.settings == nil || s.settings.redactEnabled(),
+			"allow_external_paths":      s.settings != nil && s.settings.allowExternalPathsEnabled(),
+			"allow_agent_add_workspace": s.settings == nil || s.settings.allowAgentAddWorkspaceEnabled(),
 		},
 		PromptPresets:      s.settings.presetsList(),
 		CustomPrompt:       s.settings.getCustomPrompt(),
@@ -121,8 +123,8 @@ func (u *localUI) state() uiState {
 		EffectivePublicURL: s.publicBaseURL(),
 		EffectiveBlobURL:   s.blobBaseURL(),
 		CardTools:          s.settings.cardTools(),
-		Shell:         s.shell,
-		KeyMasked:     maskKey(s.currentKey()),
+		Shell:              s.shell,
+		KeyMasked:          maskKey(s.currentKey()),
 	}
 	for _, t := range s.tools {
 		st.Tools = append(st.Tools, uiTool{
@@ -361,13 +363,15 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ApprovalCards *[]string        `json:"approval_cards"`
-		HeredocHint   *bool            `json:"heredoc_hint"`
-		RedactOutput  *bool            `json:"redact_output"`
-		PromptPresets *map[string]bool `json:"prompt_presets"`
-		CustomPrompt  *string          `json:"custom_prompt"`
-		Network       *networkConfig   `json:"network"`
-		Media         *mediaConfig     `json:"media"`
+		ApprovalCards          *[]string        `json:"approval_cards"`
+		HeredocHint            *bool            `json:"heredoc_hint"`
+		RedactOutput           *bool            `json:"redact_output"`
+		AllowExternalPaths     *bool            `json:"allow_external_paths"`
+		AllowAgentAddWorkspace *bool            `json:"allow_agent_add_workspace"`
+		PromptPresets          *map[string]bool `json:"prompt_presets"`
+		CustomPrompt           *string          `json:"custom_prompt"`
+		Network                *networkConfig   `json:"network"`
+		Media                  *mediaConfig     `json:"media"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
@@ -399,6 +403,18 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RedactOutput != nil {
 		if err := u.server.settings.setRedact(*req.RedactOutput); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.AllowExternalPaths != nil {
+		if err := u.server.settings.setAllowExternalPaths(*req.AllowExternalPaths); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.AllowAgentAddWorkspace != nil {
+		if err := u.server.settings.setAllowAgentAddWorkspace(*req.AllowAgentAddWorkspace); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -568,7 +584,7 @@ func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		Name        string   `json:"name"`
 		Backend     string   `json:"backend"`
 		Model       string   `json:"model"`
-		Description string   `json:"description"`
+		Description *string  `json:"description"`
 		Tags        []string `json:"tags"`
 		Command     []string `json:"command"`
 		Enabled     *bool    `json:"enabled"`
@@ -578,6 +594,10 @@ func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Preserve existing command/tags/description when only toggling enabled or changing default model.
+	desc := ""
+	if req.Description != nil {
+		desc = strings.TrimSpace(*req.Description)
+	}
 	if existing, ok := u.server.profileByName(strings.TrimSpace(req.Name)); ok {
 		if strings.TrimSpace(req.Backend) == "" {
 			req.Backend = existing.Backend
@@ -588,8 +608,8 @@ func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		if req.Tags == nil {
 			req.Tags = existing.Tags
 		}
-		if req.Description == "" && req.Model == existing.Model {
-			req.Description = existing.Description
+		if req.Description == nil {
+			desc = existing.Description
 		}
 		if req.Model == "" {
 			req.Model = existing.Model
@@ -603,7 +623,7 @@ func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		Name:        req.Name,
 		Backend:     req.Backend,
 		Model:       req.Model,
-		Description: req.Description,
+		Description: desc,
 		Tags:        req.Tags,
 		Command:     req.Command,
 		Enabled:     req.Enabled,

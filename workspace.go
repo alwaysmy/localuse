@@ -272,6 +272,17 @@ func (s *server) defaultRoot() string {
 	return "."
 }
 
+func (s *server) workspaceLabel(root string) string {
+	if s.workspaces != nil {
+		for _, entry := range s.workspaces.list() {
+			if entry.Path == root {
+				return entry.Name
+			}
+		}
+	}
+	return ""
+}
+
 // baseRoot maps an optional workspace argument to a directory to resolve
 // relative paths against.
 func (s *server) baseRoot(workspace string) (string, error) {

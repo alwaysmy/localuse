@@ -57,6 +57,9 @@ function Check([string]$name, [scriptblock]$body) {
     }
 }
 function Assert($cond, [string]$msg) { if (-not [bool]$cond) { throw $msg } }
+function Get-JobId([string]$result) {
+    return [regex]::Match($result, '(?m)^\s*"job_id"\s*:\s*"([^"]+)"').Groups[1].Value
+}
 
 $proc = $null
 try {
@@ -65,6 +68,7 @@ try {
     $argList = @("--listen", "127.0.0.1:$Port", "--root", $ws,
                  "--key-file", (Join-Path $runtime "secret.key"),
                  "--audit", (Join-Path $runtime "audit.jsonl"),
+                 "--deny", "localuse-selftest-deny-sentinel",
                  "--workspaces", (Join-Path $runtime "workspaces.json"),
                  "--profiles", (Join-Path $runtime "profiles.json"),
                  "--settings", (Join-Path $runtime "settings.json"))
@@ -170,8 +174,8 @@ try {
         $r = Rpc "tools/call" @{ name = "read"; arguments = @{ files = @(@{ path = "..\runtime\secret.key" }) } } 13
         Assert ($r.result.content[0].text -match "protected_path|path_outside_root") "key file readable"
     }
-    Check "dangerous command is denied" {
-        $r = Rpc "tools/call" @{ name = "shell"; arguments = @{ command = "format D: /y" } } 14
+    Check "command guard denies a harmless test sentinel" {
+        $r = Rpc "tools/call" @{ name = "shell"; arguments = @{ command = "Write-Output localuse-selftest-deny-sentinel" } } 14
         Assert ($r.result.content[0].text -match "command_denied") "not denied"
     }
 
@@ -181,12 +185,12 @@ try {
     }
     Check "shell returns a job id instead of blocking" {
         $t = Call "shell" @{ command = 'Start-Sleep -Seconds 6; Write-Output "late-ok"'; wait_ms = 1500 } 16
-        Assert ($t -match "job-[0-9-]+") "no job id"
-        Assert ($t -match "still running") "expected still-running notice"
+        Assert (Get-JobId $t) "no job id"
+        Assert ($t -match '\[wait ended\]') "expected wait-ended notice"
     }
     Check "background job finishes and can be polled by offset" {
         $start = Call "shell" @{ command = 'Write-Output "bg-ok"'; background = $true } 17
-        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        $jobId = (Get-JobId $start)
         Assert ($jobId) "no job id in: $start"
         $state = $null
         for ($i = 0; $i -lt 40; $i++) {
@@ -199,28 +203,24 @@ try {
         Assert ($state -match "next_offset") "offset missing"
     }
     Check "job_control cancel kills the process tree" {
-        # Track this job's own child PIDs: unrelated node.exe processes (editors,
-        # other agents) are always running on this machine and must not be counted.
-        $baseline = @(Get-Process node -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-        $start = Call "shell" @{ command = 'node -e "setInterval(()=>{},1000)"'; background = $true } 19
-        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        # Only observe the PID reported by this fixture's own job; never infer
+        # ownership from other node.exe instances appearing at the same time.
+        $start = Call "shell" @{ command = 'node -e ''console.log("fixture-child-pid=" + process.pid);setTimeout(()=>{},15000)'''; background = $true } 19
+        $jobId = Get-JobId $start
         Assert ($jobId) "no job id in: $start"
-        $child = @()
+        $childId = 0
         for ($i = 0; $i -lt 25; $i++) {
-            Start-Sleep -Milliseconds 300
-            $child = @(Get-Process node -ErrorAction SilentlyContinue |
-                Select-Object -ExpandProperty Id | Where-Object { $baseline -notcontains $_ })
-            if ($child.Count -gt 0) { break }
+            $state = Call "job_query" @{ job_id = $jobId; offset = 0; wait_ms = 300 } 20
+            $found = [regex]::Match($state, "fixture-child-pid=(\d+)")
+            if ($found.Success) {
+                $childId = [int]$found.Groups[1].Value
+                break
+            }
         }
-        if ($child.Count -eq 0) { throw "node child never started" }
-        $null = Call "job_control" @{ job_id = $jobId; action = "cancel" } 20
-        $alive = @()
-        for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Milliseconds 300
-            $alive = @(Get-Process -Id $child -ErrorAction SilentlyContinue)
-            if ($alive.Count -eq 0) { break }
-        }
-        Assert ($alive.Count -eq 0) ("child pids still alive: " + ($alive.Id -join ","))
+        Assert ($childId -gt 0) "test child did not report its PID"
+        $child = Get-Process -Id $childId -ErrorAction Stop
+        $null = Call "job_control" @{ job_id = $jobId; action = "cancel" } 21
+        Assert ($child.WaitForExit(8000)) "the fixture child did not exit after cancellation"
     }
     Check "native tool output is decoded to UTF-8" {
         # cmd.exe emits CP936 on a Chinese Windows; the server must return UTF-8.
@@ -232,11 +232,9 @@ try {
         Assert ($t -match "eof=True") "stdin was not at EOF: $t"
     }
     Check "exited child does not block on inherited handles" {
-        # Start-Process leaves a detached process behind; the call must still end.
-        $t = Call "shell" @{ command = "Start-Process -FilePath node -ArgumentList '-e','setInterval(()=>{},1000)' -WindowStyle Hidden; Write-Output spawned"; wait_ms = 20000 } 25
-        Assert ($t -match "spawned") "call did not return after child exit: $t"
-        Start-Sleep -Milliseconds 500
-        & taskkill /F /IM node.exe 2>$null | Out-Null
+        # The fixture process is time-bounded even without job-object cleanup.
+        $t = Call "shell" @{ command = "Start-Process -FilePath node -ArgumentList '-e','setTimeout(()=>{},15000)' -WindowStyle Hidden; Write-Output spawned"; wait_ms = 5000 } 25
+        Assert ($t -match "spawned" -and $t -match '"status": "succeeded"') "call did not return after child exit: $t"
     }
     Check "protocol 2025-06-18 is accepted" {
         $r = Invoke-RestMethod -Uri $mcp -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes(
@@ -255,7 +253,7 @@ try {
     }
     Check "job_control input defaults append_newline to true" {
         $start = Call "shell" @{ command = '$l=[Console]::In.ReadLine(); Write-Output "got=$l"'; background = $true; interactive = $true } 32
-        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        $jobId = (Get-JobId $start)
         Start-Sleep -Milliseconds 800
         $null = Call "job_control" @{ job_id = $jobId; action = "input"; input = "abc" } 33
         $state = $null
@@ -268,7 +266,7 @@ try {
     }
     Check "job_query keeps stderr independent of stdout" {
         $start = Call "shell" @{ command = 'Write-Output "o"; [Console]::Error.WriteLine("e"); Start-Sleep -Milliseconds 300'; background = $true } 35
-        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        $jobId = (Get-JobId $start)
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 300
             $state = Call "job_query" @{ job_id = $jobId; offset = 0; err_offset = 0 } 36
@@ -439,7 +437,7 @@ try {
     }
     Check "jobs can be cancelled from the console" {
         $start = Call "shell" @{ command = 'Start-Sleep -Seconds 90'; background = $true } 80
-        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        $jobId = (Get-JobId $start)
         Assert ($jobId) "no job id"
         $body = '{"id":"' + $jobId + '"}'
         $r = Invoke-RestMethod -Uri "$base/ui/api/jobs/cancel" -Method Post `
@@ -453,7 +451,7 @@ try {
         $ids = @()
         foreach ($i in 1..2) {
             $s = Call "shell" @{ command = 'Start-Sleep -Seconds 90'; background = $true } (82 + $i)
-            $ids += [regex]::Match($s, "job-\d{8}-\d{6}-\d+").Value
+            $ids += (Get-JobId $s)
         }
         $r = Invoke-RestMethod -Uri "$base/ui/api/jobs/cancel-all" -Method Post `
             -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 20 -NoProxy
@@ -462,7 +460,7 @@ try {
     }
     Check "job_query grep keeps only matching lines" {
         $start = Call "shell" @{ command = 'Write-Output "build ok"; Write-Output "error: boom"; Write-Output "warning: meh"'; background = $true } 85
-        $jobId = [regex]::Match($start, "job-\d{8}-\d{6}-\d+").Value
+        $jobId = (Get-JobId $start)
         for ($i = 0; $i -lt 20; $i++) {
             Start-Sleep -Milliseconds 300
             $state = Call "job_query" @{ job_id = $jobId; offset = 0; grep = "error" } 86

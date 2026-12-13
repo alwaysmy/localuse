@@ -132,6 +132,15 @@ type runtimeSettings struct {
 	// redactOutput masks credential-shaped strings in tool results before they
 	// leave the machine. Off means the model sees raw file content.
 	redactOutput atomic.Bool
+
+	// allowExternalPaths lets file/shell tools access absolute paths outside
+	// configured workspaces (control files like secret.key/clients.json/.git
+	// remain blocked). Off by default.
+	allowExternalPaths atomic.Bool
+
+	// allowAgentAddWorkspace lets the model register new workspaces via
+	// workspace_info(add_path=..., add_name=...). On by default.
+	allowAgentAddWorkspace atomic.Bool
 }
 
 // cardWildcard turns every destructive tool's card on.
@@ -142,23 +151,27 @@ func newRuntimeSettings(file string) *runtimeSettings {
 	for _, p := range builtinPromptPresets {
 		presets[p.ID] = p.DefaultOn
 	}
-	return &runtimeSettings{
+	rs := &runtimeSettings{
 		cards:   map[string]bool{},
 		presets: presets,
 		network: defaultNetworkConfig(),
 		media:   defaultMediaConfig(),
 		file:    file,
 	}
+	rs.allowAgentAddWorkspace.Store(true)
+	return rs
 }
 
 type settingsDocument struct {
-	ApprovalCards []string        `json:"approval_cards"`
-	HeredocHint   *bool           `json:"heredoc_hint,omitempty"`
-	RedactOutput  *bool           `json:"redact_output,omitempty"`
-	PromptPresets map[string]bool `json:"prompt_presets,omitempty"`
-	CustomPrompt  string          `json:"custom_prompt,omitempty"`
-	Network       *networkConfig  `json:"network,omitempty"`
-	Media         *mediaConfig    `json:"media,omitempty"`
+	ApprovalCards          []string        `json:"approval_cards"`
+	HeredocHint            *bool           `json:"heredoc_hint,omitempty"`
+	RedactOutput           *bool           `json:"redact_output,omitempty"`
+	AllowExternalPaths     *bool           `json:"allow_external_paths,omitempty"`
+	AllowAgentAddWorkspace *bool           `json:"allow_agent_add_workspace,omitempty"`
+	PromptPresets          map[string]bool `json:"prompt_presets,omitempty"`
+	CustomPrompt           string          `json:"custom_prompt,omitempty"`
+	Network                *networkConfig  `json:"network,omitempty"`
+	Media                  *mediaConfig    `json:"media,omitempty"`
 }
 
 // loadSettings reads the persisted switches, falling back to the given seed when
@@ -205,6 +218,12 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 	if doc.RedactOutput != nil {
 		rs.redactOutput.Store(*doc.RedactOutput)
 	}
+	if doc.AllowExternalPaths != nil {
+		rs.allowExternalPaths.Store(*doc.AllowExternalPaths)
+	}
+	if doc.AllowAgentAddWorkspace != nil {
+		rs.allowAgentAddWorkspace.Store(*doc.AllowAgentAddWorkspace)
+	}
 	if doc.Network != nil {
 		rs.network = normalizeNetworkConfig(*doc.Network)
 	}
@@ -238,13 +257,15 @@ func (rs *runtimeSettings) save() error {
 	rs.mu.RUnlock()
 
 	doc := settingsDocument{
-		ApprovalCards: rs.cardTools(),
-		HeredocHint:   boolPtr(presetsCopy["heredoc"]),
-		RedactOutput:  boolPtr(rs.redactOutput.Load()),
-		PromptPresets: presetsCopy,
-		CustomPrompt:  custom,
-		Network:       &netCfg,
-		Media:         &mediaCfg,
+		ApprovalCards:          rs.cardTools(),
+		HeredocHint:            boolPtr(presetsCopy["heredoc"]),
+		RedactOutput:           boolPtr(rs.redactOutput.Load()),
+		AllowExternalPaths:     boolPtr(rs.allowExternalPaths.Load()),
+		AllowAgentAddWorkspace: boolPtr(rs.allowAgentAddWorkspace.Load()),
+		PromptPresets:          presetsCopy,
+		CustomPrompt:           custom,
+		Network:                &netCfg,
+		Media:                  &mediaCfg,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -258,6 +279,44 @@ func (rs *runtimeSettings) save() error {
 		return err
 	}
 	return os.Rename(tmp, rs.file)
+}
+
+func (rs *runtimeSettings) allowExternalPathsEnabled() bool {
+	if rs == nil {
+		return false
+	}
+	return rs.allowExternalPaths.Load()
+}
+
+func (rs *runtimeSettings) setAllowExternalPaths(on bool) error {
+	if rs == nil {
+		return nil
+	}
+	prev := rs.allowExternalPaths.Swap(on)
+	if err := rs.save(); err != nil {
+		rs.allowExternalPaths.Store(prev)
+		return err
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) allowAgentAddWorkspaceEnabled() bool {
+	if rs == nil {
+		return true
+	}
+	return rs.allowAgentAddWorkspace.Load()
+}
+
+func (rs *runtimeSettings) setAllowAgentAddWorkspace(on bool) error {
+	if rs == nil {
+		return nil
+	}
+	prev := rs.allowAgentAddWorkspace.Swap(on)
+	if err := rs.save(); err != nil {
+		rs.allowAgentAddWorkspace.Store(prev)
+		return err
+	}
+	return nil
 }
 
 func boolPtr(v bool) *bool { return &v }

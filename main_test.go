@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -165,9 +163,9 @@ func TestShellExecCapturesOutput(t *testing.T) {
 	}
 	s := newTestServer(t)
 	args, _ := json.Marshal(map[string]any{"command": "Write-Output hi"})
-	out, err := handleShellExec(context.Background(), s, args)
+	out, err := handleShell(context.Background(), s, args)
 	if err != nil {
-		t.Fatalf("shell_exec: %v", err)
+		t.Fatalf("shell: %v", err)
 	}
 	if !strings.Contains(out.Text, "hi") {
 		t.Fatalf("expected output, got %q", out.Text)
@@ -178,11 +176,12 @@ func TestCommandGuardBlocksDestructive(t *testing.T) {
 	s := newTestServer(t)
 	s.guard = newCommandGuard(nil, true)
 	for _, cmd := range []string{`format d: /y`, `diskpart`, `vssadmin delete shadows /all`} {
-		if _, err := handleShellExec(context.Background(), s, json.RawMessage(`{"command":`+strconv.Quote(cmd)+`}`)); err == nil {
+		// Exercise the guard without executing a dangerous command on a regression.
+		if err := s.checkCommandAllowedInCwd(cmd, s.defaultRoot()); err == nil {
 			t.Fatalf("expected %q to be denied", cmd)
 		}
 	}
-	if _, err := handleShellExec(context.Background(), s, json.RawMessage(`{"command":"echo ok"}`)); err != nil {
+	if _, err := handleShell(context.Background(), s, json.RawMessage(`{"command":"echo ok"}`)); err != nil {
 		t.Fatalf("expected benign command to pass: %v", err)
 	}
 }
@@ -332,7 +331,7 @@ func TestNativeToolOutputIsDecoded(t *testing.T) {
 		"command":    `cmd /d /s /c "echo 编码测试"`,
 		"timeout_ms": 20000,
 	})
-	out, err := handleShellExec(context.Background(), s, args)
+	out, err := handleShell(context.Background(), s, args)
 	if err != nil {
 		t.Skipf("cmd unavailable: %v", err)
 	}
@@ -356,7 +355,7 @@ func TestAdbStyleStdinDoesNotHang(t *testing.T) {
 	})
 	done := make(chan toolOutput, 1)
 	go func() {
-		out, _ := handleShellExec(context.Background(), s, args)
+		out, _ := handleShell(context.Background(), s, args)
 		done <- out
 	}()
 	select {
@@ -365,38 +364,59 @@ func TestAdbStyleStdinDoesNotHang(t *testing.T) {
 			t.Fatalf("stdin was not at EOF: %q", out.Text)
 		}
 	case <-time.After(20 * time.Second):
-		t.Fatal("non-interactive shell_exec blocked on stdin")
+		t.Fatal("non-interactive shell blocked on stdin")
 	}
 }
 
 func TestExitedCommandDoesNotWaitForInheritedPipe(t *testing.T) {
-	// A child that leaves a long-lived grandchild behind must not keep the tool
-	// call alive: output goes to files, not pipes, so there is no EOF to wait
-	// for, and the job ends when the direct child exits.
-	if _, err := resolveShell("pwsh", false); err != nil {
-		t.Skip("pwsh not available")
-	}
+	// The descendant holds this job's output handles but has a bounded lifetime
+	// and no external dependencies. No process-by-name cleanup is necessary.
 	s := newTestServer(t)
-	args, _ := json.Marshal(map[string]any{
-		"command":    `Start-Process -FilePath node -ArgumentList '-e','setInterval(()=>{},1000)' -WindowStyle Hidden; Write-Output spawned`,
-		"timeout_ms": 20000,
-	})
-	done := make(chan toolOutput, 1)
-	go func() {
-		out, _ := handleShellExec(context.Background(), s, args)
-		done <- out
-	}()
-	var out toolOutput
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.jobs.startArgv(context.Background(), s, "", []string{
+		exe, "-test.run=^TestInheritedOutputChild$", "--", "parent",
+	}, s.defaultRoot(), 20*time.Second, false, "fixture", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	select {
-	case out = <-done:
-	case <-time.After(25 * time.Second):
-		t.Fatal("shell_exec hung even though the direct child exited")
+	case <-j.done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("job waited for its descendant's inherited output handles")
 	}
-	if !strings.Contains(out.Text, "spawned") {
-		t.Fatalf("missing output: %q", out.Text)
+	if got := jobResult(j, 4096).Text; !strings.Contains(got, "fixture child spawned") {
+		t.Fatalf("missing output: %q", got)
 	}
-	// Clean up the detached node process this test started.
-	_ = exec.Command("taskkill", "/F", "/IM", "node.exe").Run()
+}
+
+func TestInheritedOutputChild(t *testing.T) {
+	args := os.Args
+	if len(args) < 3 || args[len(args)-2] != "--" {
+		return
+	}
+	switch args[len(args)-1] {
+	case "parent":
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		cmd := hiddenCmd(context.Background(), exe, "-test.run=^TestInheritedOutputChild$", "--", "descendant")
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			os.Exit(3)
+		}
+		_ = cmd.Process.Release()
+		_, _ = os.Stdout.WriteString("fixture child spawned\n")
+		os.Exit(0)
+	case "descendant":
+		// This controlled test descendant exits on its own on platforms that
+		// do not use Windows Job Objects.
+		time.Sleep(12 * time.Second)
+		os.Exit(0)
+	}
 }
 
 func TestResolvePathRejectsDanglingSymlink(t *testing.T) {
@@ -505,11 +525,24 @@ func TestDeleteGuardDoesNotFlagNormalScripts(t *testing.T) {
 		`$ErrorActionPreference='Stop'; Remove-Item dist`,
 		`rm tmp.log && echo "100%"`,
 		`Remove-Item .\build -Recurse -Force; Write-Output done`,
+		`Get-ChildItem .; Remove-Item -LiteralPath .\dist\tmp.txt -Force`,
 		`del out.txt`,
 	} {
 		if te := s.checkDeleteAllowed(c, ""); te != nil {
 			t.Fatalf("%q should not be refused: %v", c, te)
 		}
+	}
+}
+
+func TestTruncateJobCommand(t *testing.T) {
+	short := "echo hello"
+	if got := truncateJobCommand(short, 240); got != short {
+		t.Fatalf("short command mutated: %q", got)
+	}
+	long := strings.Repeat("a", 300)
+	got := truncateJobCommand(long, 240)
+	if !strings.HasPrefix(got, strings.Repeat("a", 240)+"...") || !strings.Contains(got, "300 chars") {
+		t.Fatalf("unexpected truncated command: %q", got)
 	}
 }
 
@@ -528,23 +561,20 @@ func TestNormalizeShellPathHandlesUppercaseDrive(t *testing.T) {
 
 func TestWaitForJobOutputReturnsImmediatelyWhenUnreadBytesExist(t *testing.T) {
 	s := newTestServer(t)
-	args, _ := json.Marshal(map[string]any{"command": `Write-Output "already-written"`})
-	start, err := handleJobStart(context.Background(), s, args)
+	args, _ := json.Marshal(map[string]any{"command": `Write-Output "already-written"`, "background": true})
+	start, err := handleShell(context.Background(), s, args)
 	if err != nil {
-		t.Fatalf("job_start: %v", err)
+		t.Fatalf("shell background: %v", err)
 	}
-	jobID := ""
-	for _, f := range strings.Fields(start.Text) {
-		if strings.HasPrefix(f, "job-") && len(f) > 8 {
-			jobID = strings.Trim(f, `",`)
-			break
-		}
+	var meta struct {
+		ID string `json:"job_id"`
 	}
-	if jobID == "" {
-		t.Skip("could not parse job id")
+	_, body, _ := strings.Cut(start.Text, "\n")
+	if err := json.Unmarshal([]byte(body), &meta); err != nil || meta.ID == "" {
+		t.Fatalf("could not parse job ID from %q: %v", start.Text, err)
 	}
-	// Let the process write and finish before the first poll.
-	time.Sleep(1500 * time.Millisecond)
+	jobID := meta.ID
+	waitFixtureJob(t, s, jobID)
 
 	zero := int64(0)
 	q, _ := json.Marshal(map[string]any{"job_id": jobID, "offset": zero, "err_offset": zero, "wait_ms": 10000})

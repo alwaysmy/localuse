@@ -20,9 +20,9 @@
       "name": "codex-astra-6.3-low",
       "backend": "codex",
       "model": "gpt-6.3-astra",
-      "description": "GPT-6.3 Astra (low reasoning) via OpenAI Codex CLI + magpie. Clean stdout, --ephemeral --full-auto non-interactive coding agent.",
+      "description": "GPT-6.3 Astra (low reasoning) via OpenAI Codex CLI + magpie. Clean stdout, --ephemeral -s workspace-write non-interactive coding agent.",
       "tags": ["coding", "codex", "astra"],
-      "command": ["codex", "exec", "--ephemeral", "--full-auto", "-m", "{model}", "-c", "model_reasoning_effort=low", "{prompt}"]
+      "command": ["codex", "exec", "--ephemeral", "-s", "workspace-write", "-m", "{model}", "-c", "model_reasoning_effort=low", "{prompt}"]
     },
     {
       "name": "codex-astra-6.3-high",
@@ -30,23 +30,23 @@
       "model": "gpt-6.3-astra",
       "description": "GPT-6.3 Astra (high reasoning) via OpenAI Codex CLI + magpie. Deep reasoning non-interactive coding agent.",
       "tags": ["coding", "codex", "astra", "reasoning"],
-      "command": ["codex", "exec", "--ephemeral", "--full-auto", "-m", "{model}", "-c", "model_reasoning_effort=high", "{prompt}"]
+      "command": ["codex", "exec", "--ephemeral", "-s", "workspace-write", "-m", "{model}", "-c", "model_reasoning_effort=high", "{prompt}"]
     },
     {
       "name": "dsh-qwen-a3b",
       "backend": "dsh",
       "model": "office/group/qwen4-35b-a3b",
-      "description": "Qwen4-35B-A3B routing group via DeepSeek Harness (dsh headless + magpie). Clean stdout, non-interactive coding agent.",
+      "description": "Qwen4-35B-A3B routing group via DeepSeek Harness (dsh headless + magpie, danger-full-access unrestricted workspace permissions). Clean stdout, non-interactive coding agent.",
       "tags": ["cheap", "fast", "coding", "dsh"],
-      "command": ["dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--approval-policy", "never", "{prompt}"]
+      "command": ["dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--permission-mode", "danger-full-access", "{prompt}"]
     },
     {
       "name": "dsh-deepseek-flash",
       "backend": "dsh",
       "model": "office/auto/deepseek-v4.1-flash",
-      "description": "DeepSeek V4.1 Flash 1M aggregate via DeepSeek Harness (dsh headless + magpie). Clean stdout, 1M context.",
+      "description": "DeepSeek V4.1 Flash 1M aggregate via DeepSeek Harness (dsh headless + magpie, danger-full-access unrestricted workspace permissions). Clean stdout, 1M context.",
       "tags": ["cheap", "long-context", "coding", "dsh"],
-      "command": ["dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--approval-policy", "never", "{prompt}"]
+      "command": ["dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--permission-mode", "danger-full-access", "{prompt}"]
     },
     {
       "name": "pi-qwen-a3b",

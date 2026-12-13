@@ -122,26 +122,53 @@ func arrayOf(desc string, item map[string]any) map[string]any {
 	return map[string]any{"type": "array", "description": desc, "items": item}
 }
 
+func readDescription(s *server) string {
+	media := defaultMediaConfig()
+	if s != nil && s.settings != nil {
+		media = s.settings.getMedia()
+	}
+	inlineStr := fmt.Sprintf("%d KiB", media.InlineImageKiB)
+	if media.InlineImageKiB == 0 {
+		inlineStr = "disabled (always download_url)"
+	} else if media.InlineImageKiB%1024 == 0 {
+		inlineStr = fmt.Sprintf("%d MiB", media.InlineImageKiB/1024)
+	}
+	usesStr := fmt.Sprintf("%d download", media.BlobMaxUses)
+	if media.BlobMaxUses != 1 {
+		usesStr = fmt.Sprintf("%d downloads", media.BlobMaxUses)
+	}
+	scope := "inside a configured workspace"
+	if s != nil && s.externalPathsAllowed() {
+		scope = "inside a configured workspace (or any allowed external absolute path)"
+	}
+	return fmt.Sprintf(
+		"Read one or more files %s, automatically distinguishing text from media. "+
+			"Pass `path` (with optional `start_line`/`end_line`) for a single file, or `files` (up to 8 entries) for batch reads. "+
+			"Text files return line ranges and a sha256 prefix for apply_patch. "+
+			"Supported media (%s, up to 64 MiB): images <= %s return an inline MCP image block plus a temporary download_url (valid %ds, %s) when a public tunnel is active; larger images, MP4/WebM videos, and PDFs return a temporary download_url.",
+		scope, mediaExtHint, inlineStr, media.BlobTTLSec, usesStr,
+	)
+}
+
 func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 	tools := []*toolSpec{
 		{
-			Name:  "workspace_info",
-			Title: "Workspace overview",
-			Description: "Show workspace name, root path, a 1-line git summary (branch, dirty, staged/unstaged/untracked counts), and top-level entries (depth=1, up to 30). Omit `workspace` to list configured workspaces when multiple exist.",
-			ReadOnly: true,
+			Name:        "workspace_info",
+			Title:       "Workspace overview",
+			Description: "Show workspace name, root path, a 1-line git summary (branch, dirty, staged/unstaged/untracked counts), and top-level entries (depth=1, up to 30). Omit `workspace` to list configured workspaces when multiple exist. Pass `add_path` (with optional `add_name`) to register a new workspace when enabled in /ui.",
+			ReadOnly:    true,
 			Schema: obj(map[string]any{
 				"workspace": str("Name of a configured workspace (see the list this returns when omitted)"),
+				"add_path":  str("Optional absolute directory path to register as a new workspace (requires 'Allow agent to add workspaces' enabled in /ui)"),
+				"add_name":  str("Optional name for the new workspace when add_path is set (defaults to directory basename)"),
 			}),
 			Handler: handleWorkspaceInfo,
 		},
 		{
-			Name:  "read",
-			Title: "Read files or media",
-			Description: "Read one or more files inside a configured workspace, automatically distinguishing text from media. " +
-				"Pass `path` (with optional `start_line`/`end_line`) for a single file, or `files` (up to 8 entries) for batch reads. " +
-				"Text files return line ranges and a sha256 prefix for apply_patch. " +
-				"Supported media (" + mediaExtHint + ", up to 64 MiB): images <= 3 MiB return an inline MCP image block plus a one-shot temporary download_url (valid 60s, 1 download) when a public tunnel is active; larger images, MP4/WebM videos, and PDFs return a one-shot temporary download_url.",
-			ReadOnly: true,
+			Name:               "read",
+			Title:              "Read files or media",
+			DynamicDescription: readDescription,
+			ReadOnly:           true,
 			Schema: obj(map[string]any{
 				"workspace":  str("Name of a configured workspace; relative paths resolve against it"),
 				"path":       str("Single file path, absolute or relative to the workspace (shorthand for a 1-item files list)"),
@@ -199,10 +226,10 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 		{
 			Name:        "job_query",
 			Title:       "Poll a background job",
-			Description: "Return job status, exit code and output. Pass an offset to read only new bytes since the previous poll (cheap, no confirmation). Omit job_id to list all jobs. Use wait_ms for a short long-poll instead of busy-looping.",
+			Description: "Return job status, exit code and output. Pass an offset to read only new bytes since the previous poll (cheap, no confirmation). Omit job_id to list this client's jobs. With offsets, keep polling until output_complete is true, including after the job finishes. Use wait_ms for a short long-poll.",
 			ReadOnly:    true,
 			Schema: obj(map[string]any{
-				"job_id":           str("Job id; omit to list all jobs"),
+				"job_id":           str("Job id; omit to list this client's jobs"),
 				"offset":           map[string]any{"type": "integer", "description": "stdout byte offset from the previous poll; omit for a tail view"},
 				"err_offset":       map[string]any{"type": "integer", "description": "stderr byte offset from the previous poll; independent of offset"},
 				"grep":             str("Only return lines matching this regular expression, e.g. 'error|warning|FAIL'. Offsets still advance over the whole stream."),
@@ -215,16 +242,16 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 		{
 			Name:        "apply_patch",
 			Title:       "Apply file patch",
-			Description: "Apply one or more atomic file edits. Each edit either replaces a unique old_text block or creates a new file with create:true. Snapshots are taken before writing, so rollback can undo the whole call. Pass expected_sha256 from read to detect concurrent changes.",
+			Description: "Apply edits in the selected workspace, using a replacement file for each path. Each edit can replace a unique old_text block, append, or create a new file. A recovery snapshot is taken first; failures report any unresolved changes. Pass expected_sha256 from read to detect concurrent changes.",
 			Destructive: true,
 			Schema: obj(map[string]any{
 				"workspace": str("Name of a configured workspace; relative paths resolve against it"),
-				"edits": arrayOf("Edits to apply in one atomic batch", obj(map[string]any{
+				"edits": arrayOf("Edits to apply in one workspace", obj(map[string]any{
 					"path":            str("File path, absolute or relative to the workspace root"),
 					"old_text":        str("Exact text to replace; must match exactly once unless expect is set"),
 					"new_text":        str("Replacement text"),
 					"create":          boolean("Create a new file; old_text must be empty", false),
-					"expected_sha256": str("sha256 prefix returned by read; rejects stale edits"),
+					"expected_sha256": str("16-char prefix or full 64-char sha256 returned by read; rejects stale edits"),
 					"expect":          integer("Expected number of old_text occurrences (default 1)", 1),
 					"append":          boolean("Append new_text to the file instead of replacing", false),
 				}, "path")),
@@ -267,7 +294,7 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 		{
 			Name:        "job_control",
 			Title:       "Control a background job",
-			Description: "Send stdin input to (action=\"input\") or cancel (action=\"cancel\") a running background job.",
+			Description: "Send stdin input to (action=\"input\") or cancel (action=\"cancel\") a running background job owned by this client.",
 			Destructive: true,
 			Schema: obj(map[string]any{
 				"job_id":         str("Job id to control"),
@@ -295,8 +322,29 @@ const workspaceInfoMaxEntries = 30
 func handleWorkspaceInfo(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {
 		Workspace string `json:"workspace"`
+		AddPath   string `json:"add_path"`
+		AddName   string `json:"add_name"`
 	}
 	_ = json.Unmarshal(args, &a)
+
+	if strings.TrimSpace(a.AddPath) != "" {
+		if s.settings != nil && !s.settings.allowAgentAddWorkspaceEnabled() {
+			return toolOutput{}, errf("workspace_add_disabled", "agent workspace registration is disabled in /ui")
+		}
+		if s.workspaces == nil {
+			return toolOutput{}, errf("workspaces_unavailable", "workspace store is not initialized")
+		}
+		entry, err := s.workspaces.add(strings.TrimSpace(a.AddName), strings.TrimSpace(a.AddPath))
+		if err != nil {
+			return toolOutput{}, errf("invalid_args", "add workspace failed: %v", err)
+		}
+		var out strings.Builder
+		fmt.Fprintf(&out, "added workspace %q -> %s\n\nconfigured workspaces:\n", entry.Name, entry.Path)
+		for _, e := range s.workspaces.list() {
+			fmt.Fprintf(&out, "  %-20s %s\n", e.Name, e.Path)
+		}
+		return toolOutput{Text: out.String()}, nil
+	}
 
 	// With no workspace argument, list what is configured instead of assuming
 	// one. That is how the model discovers the names it can pass elsewhere.
@@ -314,6 +362,7 @@ func handleWorkspaceInfo(ctx context.Context, s *server, args json.RawMessage) (
 	if rootErr != nil {
 		return toolOutput{}, rootErr
 	}
+	observeWorkspace(ctx, s.workspaceLabel(root))
 
 	wsName := strings.TrimSpace(a.Workspace)
 	if wsName == "" && s.workspaces != nil {
@@ -497,6 +546,7 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 	if baseErr != nil {
 		return toolOutput{}, baseErr
 	}
+	observeWorkspace(ctx, s.workspaceLabel(base))
 
 	protected := protectedPaths(s)
 	var b strings.Builder
@@ -593,7 +643,7 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 		text, decodeNote, decodeErr := decodeTextFile(raw)
 		if decodeErr != nil {
 			noteFailure(s.relative(p), errf("binary_file",
-				"looks binary (%s); use shell_exec (Format-Hex or strings) to inspect it", binaryHeadNote(raw)))
+				"looks binary (%s); use shell (Format-Hex or strings) to inspect it", binaryHeadNote(raw)))
 			continue
 		}
 		sum := sha256.Sum256(raw)
@@ -703,6 +753,7 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 	if baseErr != nil {
 		return toolOutput{}, baseErr
 	}
+	observeWorkspace(ctx, s.workspaceLabel(base))
 	target := base
 	if a.Path != "" {
 		target, err = s.resolvePathAt(base, a.Path)
@@ -715,6 +766,7 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 	var b strings.Builder
 	var visitErr error
 	protected := protectedPaths(s)
+	roots := s.currentRoots()
 	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -726,9 +778,14 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 			return nil
 		}
 		if d.IsDir() {
-			if skipDir(d.Name()) && p != target {
+			if p != target && (skipDir(d.Name()) || !sameWorkspacePath(base, innermostWorkspace(p, roots))) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		// Do not follow links or other special entries while walking. A
+		// link could point at a protected file or another workspace.
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if hits >= a.MaxHits {
@@ -790,66 +847,6 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 	return toolOutput{Text: b.String()}, nil
 }
 
-func handleGitDiff(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
-	var a struct {
-		Workspace    string   `json:"workspace"`
-		Cwd          string   `json:"cwd"`
-		Staged       bool     `json:"staged"`
-		BaseRef      string   `json:"base_ref"`
-		Paths        []string `json:"paths"`
-		ContextLines int      `json:"context_lines"`
-		MaxBytes     int      `json:"max_bytes"`
-	}
-	_ = json.Unmarshal(args, &a)
-	if a.ContextLines <= 0 || a.ContextLines > 1000 {
-		a.ContextLines = 3
-	}
-	if a.MaxBytes <= 0 {
-		a.MaxBytes = 98304
-	}
-
-	gitArgs := []string{"diff", "--no-ext-diff", "--no-textconv", fmt.Sprintf("-U%d", a.ContextLines)}
-	if a.Staged {
-		gitArgs = append(gitArgs, "--staged")
-	}
-	if a.BaseRef != "" {
-		gitArgs = append(gitArgs, a.BaseRef)
-	}
-	if len(a.Paths) > 0 {
-		gitArgs = append(gitArgs, "--")
-		for _, p := range a.Paths {
-			gitArgs = append(gitArgs, p)
-		}
-	}
-
-	base, baseErr := s.baseRoot(a.Workspace)
-	if baseErr != nil {
-		return toolOutput{}, baseErr
-	}
-	dir := base
-	if strings.TrimSpace(a.Cwd) != "" {
-		var err error
-		dir, err = s.resolvePathAt(base, a.Cwd)
-		if err != nil {
-			return toolOutput{}, err
-		}
-		if !hasPathPrefix(dir, base) {
-			return toolOutput{}, errf("invalid_path", "cwd %q must stay inside workspace %q", a.Cwd, s.relative(base))
-		}
-	}
-	out, err := runGit(ctx, dir, gitArgs...)
-	if err != nil {
-		return toolOutput{}, errf("git_failed", "%v", err)
-	}
-	if strings.TrimSpace(out) == "" {
-		return toolOutput{Text: "(no changes)"}, nil
-	}
-	if len(out) > a.MaxBytes {
-		out = truncateUTF8(out, a.MaxBytes) + "\n... (truncated; narrow paths or lower context_lines)\n"
-	}
-	return toolOutput{Text: out}, nil
-}
-
 func handleListModels(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
 	var a struct {
 		Query string `json:"query"`
@@ -876,12 +873,12 @@ func handleListModels(ctx context.Context, s *server, args json.RawMessage) (too
 		Models    []magpieModel `json:"models,omitempty"`
 	}
 	out := struct {
-		Profiles []profileInfo `json:"profiles"`
+		Profiles []profileInfo  `json:"profiles"`
 		Magpie   *magpieSummary `json:"magpie,omitempty"`
-		Notes    string        `json:"notes"`
+		Notes    string         `json:"notes"`
 	}{
 		Profiles: make([]profileInfo, 0, len(profiles)),
-		Notes:    "Use job_start with profile=<name> and prompt=<text> to run an agent with its default model, or pass model=<magpie_model_id> to override the model dynamically. Pass query=<keyword> to list_models to search all Magpie models.",
+		Notes:    "Use shell with profile=<name> and prompt=<text> to run an agent with its default model, or pass model=<magpie_model_id> to override the model dynamically. Pass query=<keyword> to list_models to search all Magpie models.",
 	}
 	for _, p := range profiles {
 		out.Profiles = append(out.Profiles, profileInfo{

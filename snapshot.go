@@ -28,6 +28,8 @@ type snapshotManifest struct {
 	ID        string          `json:"id"`
 	CreatedAt string          `json:"created_at"`
 	Tool      string          `json:"tool"`
+	Owner     string          `json:"owner,omitempty"`
+	State     string          `json:"state,omitempty"`
 	Entries   []snapshotEntry `json:"entries"`
 }
 
@@ -44,64 +46,62 @@ func (s *server) trashDirFor(root string) string {
 	return filepath.Join(root, ".mcp-trash")
 }
 
-// createSnapshot copies the current bytes of every affected path into
-// .mcp-trash/<id>/ so the change can be reversed later.
-func (s *server) createSnapshot(tool string, paths []string) (*snapshotManifest, error) {
-	id := fmt.Sprintf("%s-%s", time.Now().Format("20060102-150405"), randomHex(4))
-	// Snapshots live beside the files they protect: use the workspace that owns
-	// the first edited path, not whatever the default happens to be.
-	root := s.defaultRoot()
-	if len(paths) > 0 {
-		for _, candidate := range s.currentRoots() {
-			if hasPathPrefix(paths[0], candidate) {
-				root = candidate
-				break
-			}
-		}
+type snapshotSource struct {
+	path        string
+	before      []byte
+	existed     bool
+	afterSHA256 string
+}
+
+func (m *snapshotManifest) ownerID() string {
+	if m.Owner == "" {
+		return legacyClientID
 	}
-	dir := filepath.Join(s.trashDirFor(root), id)
-	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o700); err != nil {
+	return m.Owner
+}
+
+// Snapshot the planned bytes, not another read that could race an editor.
+func (s *server) createSnapshot(root, owner string, sources []snapshotSource) (*snapshotManifest, error) {
+	id := time.Now().UTC().Format("20060102-150405") + "-" + randomHex(16)
+	trashDir := s.trashDirFor(root)
+	if err := os.MkdirAll(trashDir, 0o700); err != nil {
 		return nil, err
 	}
-	m := &snapshotManifest{TrashDir: s.trashDirFor(root), ID: id, CreatedAt: time.Now().Format(time.RFC3339), Tool: tool}
-
-	seen := map[string]bool{}
-	for _, p := range paths {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		entry := snapshotEntry{Path: p, Rel: s.relative(p)}
-		info, err := os.Stat(p)
-		switch {
-		case err == nil && !info.IsDir():
-			entry.Existed = true
-			entry.BackupRel = filepath.Join("files", fmt.Sprintf("%03d", len(m.Entries)))
-			raw, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return nil, readErr
-			}
-			if writeErr := os.WriteFile(filepath.Join(dir, entry.BackupRel), raw, 0o600); writeErr != nil {
-				return nil, writeErr
-			}
-		case err == nil && info.IsDir():
-			return nil, fmt.Errorf("%s is a directory; only files can be patched", entry.Rel)
-		case errors.Is(err, os.ErrNotExist):
-			entry.Existed = false
-		default:
+	dir := filepath.Join(trashDir, id)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(filepath.Join(dir, "files"), 0o700); err != nil {
+		return nil, err
+	}
+	m := &snapshotManifest{TrashDir: trashDir, ID: id, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Tool: "apply_patch", Owner: owner, State: "prepared"}
+	for i, source := range sources {
+		rel, err := filepath.Rel(root, source.path)
+		if err != nil {
 			return nil, err
+		}
+		entry := snapshotEntry{Path: source.path, Rel: filepath.ToSlash(rel), Existed: source.existed, AfterSHA256: source.afterSHA256}
+		if entry.Existed {
+			entry.BackupRel = filepath.Join("files", fmt.Sprintf("%03d", i))
+			if err := os.WriteFile(filepath.Join(dir, entry.BackupRel), source.before, 0o600); err != nil {
+				return nil, err
+			}
 		}
 		m.Entries = append(m.Entries, entry)
 	}
-
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), b, 0o600); err != nil {
+	if err := saveSnapshotManifest(m); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+func saveSnapshotManifest(m *snapshotManifest) error {
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(filepath.Join(m.TrashDir, m.ID, "manifest.json"), b)
 }
 
 // latestSnapshot finds the newest snapshot across every workspace.
@@ -162,36 +162,77 @@ func (s *server) loadSnapshotFrom(trashDir, id string) (*snapshotManifest, error
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
+	if m.ID != id || len(m.Entries) == 0 || len(m.Entries) > 16 {
+		return nil, errors.New("invalid snapshot manifest")
+	}
+	for i, entry := range m.Entries {
+		if entry.Existed && entry.BackupRel != filepath.Join("files", fmt.Sprintf("%03d", i)) {
+			return nil, errors.New("invalid snapshot backup path")
+		}
+	}
 	m.TrashDir = trashDir
 	return &m, nil
 }
 
-// restoreSnapshot writes every entry back to its pre-patch state. Files that
-// did not exist before the patch are removed.
-func (s *server) restoreSnapshot(m *snapshotManifest) (restored, removed []string, err error) {
-	trash := m.TrashDir
-	if trash == "" {
-		trash = s.trashDir()
+func (s *server) validateSnapshotTarget(m *snapshotManifest, entry snapshotEntry) error {
+	root := filepath.Dir(m.TrashDir)
+	if !filepath.IsAbs(entry.Path) {
+		return fmt.Errorf("%s: snapshot target is not absolute", entry.Rel)
 	}
-	dir := filepath.Join(trash, m.ID)
-	for _, e := range m.Entries {
-		if e.Existed {
-			raw, readErr := os.ReadFile(filepath.Join(dir, e.BackupRel))
+	path, err := s.resolvePathAt(root, entry.Path)
+	if err != nil || !sameWorkspacePath(path, entry.Path) || isProtected(path, protectedPaths(s)) {
+		return fmt.Errorf("%s: snapshot target no longer resolves to the original writable workspace path", entry.Rel)
+	}
+	info, statErr := os.Lstat(path)
+	if statErr == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s: snapshot target is no longer a regular file", entry.Rel)
+	}
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("%s: could not verify snapshot target: %w", entry.Rel, statErr)
+	}
+	return nil
+}
+
+func snapshotEntryMatchesAfter(entry snapshotEntry) bool {
+	if entry.AfterSHA256 == "" {
+		return false
+	}
+	raw, err := os.ReadFile(entry.Path)
+	return err == nil && sha256Hex(raw) == entry.AfterSHA256
+}
+
+// Restore independently and report every skipped or unsuccessful entry.
+func (s *server) restoreSnapshotEntries(m *snapshotManifest, entries []snapshotEntry, force bool) (restored, removed []string, err error) {
+	dir := filepath.Join(m.TrashDir, m.ID)
+	for _, entry := range entries {
+		if targetErr := s.validateSnapshotTarget(m, entry); targetErr != nil {
+			err = errors.Join(err, targetErr)
+			continue
+		}
+		if !force && !snapshotEntryMatchesAfter(entry) {
+			err = errors.Join(err, fmt.Errorf("%s: output version changed; left untouched", entry.Rel))
+			continue
+		}
+		if entry.Existed {
+			raw, readErr := os.ReadFile(filepath.Join(dir, entry.BackupRel))
 			if readErr != nil {
-				return restored, removed, fmt.Errorf("read backup for %s: %w", e.Rel, readErr)
+				err = errors.Join(err, fmt.Errorf("read backup for %s: %w", entry.Rel, readErr))
+				continue
 			}
-			if writeErr := atomicWrite(e.Path, raw); writeErr != nil {
-				return restored, removed, fmt.Errorf("restore %s: %w", e.Rel, writeErr)
+			if writeErr := atomicWrite(entry.Path, raw); writeErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore %s: %w", entry.Rel, writeErr))
+				continue
 			}
-			restored = append(restored, e.Rel)
+			restored = append(restored, entry.Rel)
 		} else {
-			if removeErr := os.Remove(e.Path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return restored, removed, fmt.Errorf("remove %s: %w", e.Rel, removeErr)
+			if removeErr := os.Remove(entry.Path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("remove %s: %w", entry.Rel, removeErr))
+				continue
 			}
-			removed = append(removed, e.Rel)
+			removed = append(removed, entry.Rel)
 		}
 	}
-	return restored, removed, nil
+	return restored, removed, err
 }
 
 func atomicWrite(path string, data []byte) error {
@@ -230,39 +271,11 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// updateSnapshotAfterHashes records post-write file hashes in manifest.json so
-// rollback can detect external edits made after apply_patch.
-func (s *server) updateSnapshotAfterHashes(m *snapshotManifest, afterByPath map[string]string) error {
-	for i := range m.Entries {
-		if h, ok := afterByPath[m.Entries[i].Path]; ok {
-			m.Entries[i].AfterSHA256 = h
-		}
-	}
-	trash := m.TrashDir
-	if trash == "" {
-		trash = s.trashDir()
-	}
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWrite(filepath.Join(trash, m.ID, "manifest.json"), b)
-}
-
-// verifySnapshotBeforeRestore checks that every file touched by the snapshot
-// still matches its post-patch hash (so rollback won't clobber later user edits).
+// Missing or mismatched post-images are conflicts, not permission to overwrite.
 func verifySnapshotBeforeRestore(m *snapshotManifest) []string {
 	var modified []string
 	for _, e := range m.Entries {
-		if e.AfterSHA256 == "" {
-			continue
-		}
-		raw, err := os.ReadFile(e.Path)
-		if err != nil {
-			modified = append(modified, fmt.Sprintf("%s (unreadable/deleted)", e.Rel))
-			continue
-		}
-		if sha256Hex(raw) != e.AfterSHA256 {
+		if !snapshotEntryMatchesAfter(e) {
 			modified = append(modified, e.Rel)
 		}
 	}

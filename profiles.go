@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // profile describes one local CLI agent backend configuration.
@@ -301,22 +300,4 @@ func backendAvailable(p *profile) bool {
 	cmd0 = strings.TrimSuffix(cmd0, ".ps1")
 	_, err := exec.LookPath(cmd0)
 	return err == nil
-}
-
-// auditJobStart records a job_start event with profile metadata.
-func (s *server) auditJobStart(profileName, model, jobID string) {
-	if s.audit == nil {
-		return
-	}
-	args, _ := json.Marshal(map[string]string{
-		"job_id":  jobID,
-		"profile": profileName,
-		"model":   model,
-	})
-	s.audit.Write(auditRecord{
-		Time: time.Now().Format(time.RFC3339),
-		Tool: "job_start",
-		Args: args,
-		OK:   true,
-	})
 }

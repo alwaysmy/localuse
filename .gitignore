@@ -1,8 +1,11 @@
 .runtime/
 .mcp-trash/
 .worktree/
+.bench*/
 *.exe
 *.exe~
+*.exe.bak
+localuse-next.exe
 
 # local reference material, not part of the project
 参考/

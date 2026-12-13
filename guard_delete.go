@@ -33,63 +33,126 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 	}
 	protected := protectedPaths(s)
 
-	for _, raw := range tokenizeArgs(command) {
-		if isFlagOrVerb(raw) || isShellKeyword(raw) {
+	hasPipe := strings.Contains(command, "|")
+	for _, stmt := range splitCommandStatements(command) {
+		if !deleteVerb.MatchString(stmt) {
 			continue
 		}
-		// Only path-shaped tokens are candidates. Without this, any command
-		// containing a delete verb inspects every word, so ordinary scripts such
-		// as `$ErrorActionPreference='Stop'; Remove-Item dist` were refused.
-		if !looksLikePath(raw) {
-			continue
+		var pathTokens []string
+		for _, raw := range tokenizeArgs(stmt) {
+			if isFlagOrVerb(raw) || isShellKeyword(raw) {
+				continue
+			}
+			// Only path-shaped tokens are candidates. Without this, any command
+			// containing a delete verb inspects every word, so ordinary scripts such
+			// as `$ErrorActionPreference='Stop'; Remove-Item dist` were refused.
+			if looksLikePath(raw) {
+				pathTokens = append(pathTokens, raw)
+			}
 		}
-		// Variable expansion hides the real target ($env:TEMP, %TEMP%).
-		if strings.ContainsAny(raw, "$%`") {
-			return errf("delete_dynamic_path",
-				"refusing to delete %q: the target is a shell variable, so the real path cannot be verified; pass a literal workspace-relative path instead", raw)
+		// Pipeline bypass guard: e.g. `Get-ChildItem C:\Windows\Temp | Remove-Item -Recurse`
+		// has no path tokens in the Remove-Item statement itself. Fall back to
+		// scanning path tokens from the whole command when piped.
+		if len(pathTokens) == 0 && hasPipe {
+			for _, raw := range tokenizeArgs(command) {
+				if isFlagOrVerb(raw) || isShellKeyword(raw) {
+					continue
+				}
+				if looksLikePath(raw) {
+					pathTokens = append(pathTokens, raw)
+				}
+			}
 		}
-		// A single leading backslash is drive-rooted but has no volume, so its
-		// true target is ambiguous. Treat it as outside.
-		if leadingBackslashes(raw) == 1 {
-			return errf("delete_outside_root",
-				"refusing to delete %q: drive-rooted paths without a volume letter are not allowed", raw)
-		}
-		norm := normalizeShellPath(raw)
-		if norm == "" {
-			// MSYS-internal path such as /tmp; the shell owns it.
-			continue
-		}
-		abs := norm
-		if !filepath.IsAbs(abs) {
-			abs = filepath.Join(base, abs)
-		}
-		abs = filepath.Clean(abs)
+		for _, raw := range pathTokens {
+			// Variable expansion hides the real target ($env:TEMP, %TEMP%).
+			if strings.ContainsAny(raw, "$%`") {
+				return errf("delete_dynamic_path",
+					"refusing to delete %q: the target is a shell variable, so the real path cannot be verified; pass a literal workspace-relative path instead", raw)
+			}
+			// A single leading backslash is drive-rooted but has no volume, so its
+			// true target is ambiguous. Treat it as outside.
+			if leadingBackslashes(raw) == 1 {
+				return errf("delete_outside_root",
+					"refusing to delete %q: drive-rooted paths without a volume letter are not allowed", raw)
+			}
+			norm := normalizeShellPath(raw)
+			if norm == "" {
+				// MSYS-internal path such as /tmp; the shell owns it.
+				continue
+			}
+			abs := norm
+			if !filepath.IsAbs(abs) {
+				abs = filepath.Join(base, abs)
+			}
+			abs = filepath.Clean(abs)
 
-		if isProtected(abs, protected) {
-			return errf("delete_protected",
-				"refusing to delete %q: it is a control file or .git inside the workspace", raw)
-		}
-		for _, root := range s.currentRoots() {
-			if filepath.Clean(abs) == filepath.Clean(root) {
+			if isProtected(abs, protected) || hasProtectedSegment(abs) {
+				return errf("delete_protected",
+					"refusing to delete %q: it is a control file or .git directory", raw)
+			}
+			for _, root := range s.currentRoots() {
+				if filepath.Clean(abs) == filepath.Clean(root) {
+					return errf("delete_root",
+						"refusing to delete the workspace root itself (%q)", root)
+				}
+			}
+
+			if filepath.Dir(abs) == abs {
 				return errf("delete_root",
-					"refusing to delete the workspace root itself (%q)", root)
+					"refusing to delete filesystem/drive root %q", abs)
 			}
-		}
 
-		inside := false
-		for _, root := range s.currentRoots() {
-			if hasPathPrefix(abs, root) {
-				inside = true
-				break
+			inside := false
+			for _, root := range s.currentRoots() {
+				if hasPathPrefix(abs, root) {
+					inside = true
+					break
+				}
 			}
-		}
-		if !inside {
-			return errf("delete_outside_root",
-				"refusing to delete %q: it resolves outside the workspace %v; move the target inside the workspace, or ask the user to run this manually",
-				raw, s.currentRoots())
+			if !inside {
+				return errf("delete_outside_root",
+					"refusing to delete %q: it resolves outside the workspace %v; move the target inside the workspace, or ask the user to run this manually",
+					raw, s.currentRoots())
+			}
 		}
 	}
 	return nil
+}
+
+// splitCommandStatements splits a command string on unquoted statement
+// separators (;, |, &, newline) so non-delete statements referencing "." or
+// other paths do not trigger false positives on an adjacent delete command.
+func splitCommandStatements(command string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			cur.WriteByte(c)
+		case ';', '|', '&', '\n', '\r':
+			flush()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
 }
 
 // tokenizeArgs splits a command line into argv-ish tokens, honouring single and

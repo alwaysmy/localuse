@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -40,6 +39,7 @@ type config struct {
 	roots          []string
 	listen         string
 	keyFile        string
+	clientsFile    string
 	auditPath      string
 	logFile        string
 	maxBody        int64
@@ -63,6 +63,7 @@ type server struct {
 	keyMu         sync.RWMutex
 	key           string
 	keyPath       string
+	clientsPath   string
 	auditPath     string
 	logPath       string
 	maxBody       int64
@@ -95,13 +96,14 @@ func main() {
 	flag.Var(&roots, "root", "allowed workspace root (repeatable). Defaults to the current directory")
 	flag.StringVar(&cfg.listen, "listen", "127.0.0.1:8787", "listen address")
 	flag.StringVar(&cfg.keyFile, "key-file", filepath.Join(".runtime", "secret.key"), "path to the bearer key file (created if missing)")
+	flag.StringVar(&cfg.clientsFile, "clients", "", "optional JSON file with named MCP client token verifiers")
 	flag.StringVar(&cfg.auditPath, "audit", filepath.Join(".runtime", "audit.jsonl"), "path to the JSONL audit log")
 	flag.StringVar(&cfg.logFile, "log", filepath.Join(".runtime", "localuse.log"), "path to the runtime log file (empty disables file logging)")
 	flag.Int64Var(&maxBodyMB, "max-body-mb", 16, "maximum request body size in MiB")
-	flag.IntVar(&cfg.maxJobs, "max-jobs", 4, "maximum number of concurrently running jobs")
+	flag.IntVar(&cfg.maxJobs, "max-jobs", 256, "maximum number of concurrently running jobs")
 	flag.Var(&denyPatterns, "deny", "extra regex; matching commands are refused (repeatable)")
 	flag.BoolVar(&noDefaultDeny, "no-default-deny", false, "disable the built-in destructive-command deny list")
-	flag.StringVar(&cfg.shell, "shell", "pwsh", "shell for shell_exec and job_start: pwsh or bash")
+	flag.StringVar(&cfg.shell, "shell", "pwsh", "shell for the shell tool: pwsh or bash")
 	flag.StringVar(&cfg.profilesPath, "profiles", "profiles.json", "path to profiles.json (missing file = feature disabled)")
 	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
 	flag.StringVar(&cfg.everythingURL, "everything-url", "http://127.0.0.1:23333", "Everything HTTP server used by find_files; empty disables the tool")
@@ -113,6 +115,7 @@ func main() {
 	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
 	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit)")
 	flag.Parse()
+	enablePerMonitorDPI()
 
 	if cfg.logFile != "" {
 		if abs, absErr := filepath.Abs(cfg.logFile); absErr == nil {
@@ -157,6 +160,16 @@ func main() {
 	// path and the key file would become readable through a tool.
 	if abs, absErr := filepath.Abs(cfg.keyFile); absErr == nil {
 		cfg.keyFile = resolveExisting(abs)
+	}
+	if cfg.clientsFile != "" {
+		abs, err := filepath.Abs(cfg.clientsFile)
+		if err != nil {
+			log.Fatalf("resolve client verifier file: %v", err)
+		}
+		cfg.clientsFile = resolveExisting(abs)
+		if _, err := readClientVerifiers(cfg.clientsFile); err != nil {
+			log.Printf("named MCP clients unavailable: check the configured verifier file")
+		}
 	}
 	if abs, absErr := filepath.Abs(cfg.auditPath); absErr == nil {
 		cfg.auditPath = resolveExisting(abs)
@@ -210,23 +223,24 @@ func main() {
 	}
 
 	s := &server{
-		roots:      cfg.roots,
-		key:        key,
-		keyPath:    cfg.keyFile,
-		auditPath:  cfg.auditPath,
-		logPath:    cfg.logFile,
-		maxBody:    cfg.maxBody,
-		audit:      audit,
-		jobs:       jobs,
-		guard:      newCommandGuard(denyPatterns, !noDefaultDeny),
-		shell:      cfg.shell,
-		everything: newEverythingClient(cfg.everythingURL),
-		magpie:     newMagpieClient(cfg.magpieURL),
-		workspaces: workspaces,
-		settings:   settings,
-		profiles:   profiles,
-		started:    time.Now(),
-		blobs:      newBlobStore(),
+		roots:       cfg.roots,
+		key:         key,
+		keyPath:     cfg.keyFile,
+		clientsPath: cfg.clientsFile,
+		auditPath:   cfg.auditPath,
+		logPath:     cfg.logFile,
+		maxBody:     cfg.maxBody,
+		audit:       audit,
+		jobs:        jobs,
+		guard:       newCommandGuard(denyPatterns, !noDefaultDeny),
+		shell:       cfg.shell,
+		everything:  newEverythingClient(cfg.everythingURL),
+		magpie:      newMagpieClient(cfg.magpieURL),
+		workspaces:  workspaces,
+		settings:    settings,
+		profiles:    profiles,
+		started:     time.Now(),
+		blobs:       newBlobStore(),
 	}
 	s.tools = buildTools(cfg.shell, s.everything != nil)
 	s.toolsByName = make(map[string]*toolSpec, len(s.tools))
@@ -474,32 +488,36 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	got := strings.TrimPrefix(r.URL.Path, "/mcp/")
-	key := s.currentKey()
-	if len(got) != len(key) || subtle.ConstantTimeCompare([]byte(got), []byte(key)) != 1 {
+	clientID, ok := s.authenticateMCP(strings.TrimPrefix(r.URL.Path, "/mcp/"))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	s.recordPublicHost(r)
+	r = r.WithContext(withClient(r.Context(), clientID))
 	// A browser page cannot know the key, but if the key leaks we still do not
 	// want arbitrary origins driving this server. Server-to-server calls from
 	// Gemini carry no Origin header, so only a wrong one is rejected.
 	if origin := r.Header.Get("Origin"); origin != "" && !allowedOrigin(origin) {
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "origin_not_allowed"})
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
 	if v := r.Header.Get("Mcp-Protocol-Version"); v != "" && !supportedProtocolVersion(v) {
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "unsupported_protocol"})
 		http.Error(w, "unsupported MCP protocol version", http.StatusBadRequest)
 		return
 	}
 
 	switch r.Method {
 	case http.MethodPost:
+		s.recordPublicHost(r)
 		s.handlePost(w, r)
 	case http.MethodGet, http.MethodDelete:
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "method_not_allowed"})
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "this server is stateless; use POST", http.StatusMethodNotAllowed)
 	default:
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "method_not_allowed"})
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -564,6 +582,7 @@ func (s *server) handlePost(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxBody)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "unreadable_body"})
 		http.Error(w, "request body too large or unreadable", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -574,15 +593,12 @@ func (s *server) handlePost(w http.ResponseWriter, r *http.Request) {
 		// 2025-03-26 clients may batch requests; answer with a JSON array.
 		var batch []rpcRequest
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "parse_error"})
 			writeRPC(w, nil, nil, &rpcError{Code: -32700, Message: "parse error: " + err.Error()})
 			return
 		}
 		responses := make([]rpcResponse, 0, len(batch))
 		for _, one := range batch {
-			// Notifications inside a batch get no reply at all (JSON-RPC 2.0).
-			if isNotification(one) {
-				continue
-			}
 			if resp := s.dispatchCtx(r.Context(), one); resp != nil {
 				resp.JSONRPC = "2.0"
 				responses = append(responses, *resp)
@@ -597,15 +613,13 @@ func (s *server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "parse_error"})
 		writeRPC(w, nil, nil, &rpcError{Code: -32700, Message: "parse error: " + err.Error()})
 		return
 	}
 	if req.Method == "" {
+		s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "missing_method"})
 		writeRPC(w, req.ID, nil, &rpcError{Code: -32600, Message: "invalid request: missing method"})
-		return
-	}
-	if isNotification(req) {
-		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	if resp := s.dispatchCtx(r.Context(), req); resp != nil {
@@ -630,12 +644,33 @@ func (s *server) dispatch(req rpcRequest) *rpcResponse {
 	return s.dispatchCtx(context.Background(), req)
 }
 
-// dispatchCtx is dispatch with the caller's context, so a client disconnect
-// cancels a running tool instead of leaving it to finish on its own.
+// dispatchCtx uses the caller's timeout for synchronous work. Shell jobs have
+// their own lifetime and can outlive the request that started them.
 func (s *server) dispatchCtx(parent context.Context, req rpcRequest) *rpcResponse {
+	ctx := withRequestTrace(parent)
 	if isNotification(req) {
+		if req.Method == "notifications/initialized" {
+			s.auditRequest(ctx, auditRecord{Event: "mcp_request", Method: req.Method, OK: true})
+		}
 		return nil
 	}
+	if req.Method == "tools/call" {
+		return s.toolCall(req, ctx)
+	}
+
+	start := time.Now()
+	resp := s.dispatchRPC(req)
+	method := req.Method
+	rec := auditRecord{Event: "mcp_request", Method: method, OK: resp.Error == nil, Duration: time.Since(start).Milliseconds()}
+	if !rec.OK {
+		rec.Method = "unknown"
+		rec.Code = "method_not_found"
+	}
+	s.auditRequest(ctx, rec)
+	return resp
+}
+
+func (s *server) dispatchRPC(req rpcRequest) *rpcResponse {
 	switch req.Method {
 	case "initialize":
 		var p struct {
@@ -676,9 +711,6 @@ func (s *server) dispatchCtx(parent context.Context, req rpcRequest) *rpcRespons
 		}
 		return &rpcResponse{ID: req.ID, Result: map[string]any{"tools": tools}}
 
-	case "tools/call":
-		return s.toolCall(req, parent)
-
 	default:
 		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}
 	}
@@ -690,13 +722,16 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(req.Params, &p); err != nil {
+		s.auditRequest(parent, auditRecord{Event: "mcp_rejected", Method: "tools/call", Code: "invalid_params"})
 		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
 	}
 	tool, ok := s.toolsByName[p.Name]
 	if !ok {
+		s.auditRequest(parent, auditRecord{Event: "mcp_rejected", Method: "tools/call", Code: "unknown_tool"})
 		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool: " + p.Name}}
 	}
 
+	s.auditRequest(parent, auditRecord{Event: "tool_started", Method: "tools/call", Tool: tool.Name, OK: true})
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(parent, 120*time.Second)
 	defer cancel()
@@ -709,7 +744,7 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 		if !errors.As(terr, &te) {
 			te = errf("internal_error", "%v", terr)
 		}
-		s.auditToolCall(p.Name, p.Arguments, duration, false, te.Code+": "+te.Message)
+		s.auditRequest(parent, auditRecord{Event: "tool_finished", Method: "tools/call", Tool: tool.Name, Duration: duration, Code: te.Code})
 		payload, _ := json.Marshal(map[string]any{
 			"ok":    false,
 			"error": te,
@@ -720,7 +755,7 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 		}}
 	}
 
-	s.auditToolCall(p.Name, p.Arguments, duration, true, "")
+	s.auditRequest(parent, auditRecord{Event: "tool_finished", Method: "tools/call", Tool: tool.Name, Duration: duration, OK: true})
 	text := out.Text
 	if s.settings != nil && s.settings.redactEnabled() {
 		masked, changed := redactText(text, s.currentKey())

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Job output budgets. Long logs are truncated by default so a single poll cannot
@@ -48,8 +50,11 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 	if a.WaitMS < 0 || a.WaitMS > 30000 {
 		a.WaitMS = 0
 	}
+	if s.jobs == nil {
+		return toolOutput{}, errf("jobs_unavailable", "job manager is not initialized")
+	}
 	if strings.TrimSpace(a.JobID) == "" {
-		jobs := s.jobs.list()
+		jobs := s.jobs.listOwned(clientFromContext(ctx))
 		var rows []map[string]any
 		for _, j := range jobs {
 			rows = append(rows, j.snapshot())
@@ -60,19 +65,28 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 		b, _ := json.MarshalIndent(rows, "", "  ")
 		return toolOutput{Text: string(b)}, nil
 	}
-	j, ok := s.jobs.get(a.JobID)
-	if !ok {
-		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
+	j, release, err := s.acquireOwnedJob(ctx, a.JobID)
+	if err != nil {
+		return toolOutput{}, err
 	}
+	defer release()
 
 	if a.WaitMS > 0 {
 		waitForJobOutput(ctx, j, time.Duration(a.WaitMS)*time.Millisecond, a.Offset, a.ErrOffset)
 	}
 
+	// Take status before any output reads. Seeing terminal status guarantees
+	// the two byte boundaries came from the completed job, not a live stat.
+	state := j.outputState()
+	if state.outputErr {
+		return toolOutput{}, jobOutputUnavailable()
+	}
 	if a.Offset == nil && a.ErrOffset == nil {
-		meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
-		stdout, _, _ := readTail(j.OutPath, a.MaxBytes)
-		stderr, _, _ := readTail(j.ErrPath, a.MaxBytes/2)
+		meta, _ := json.MarshalIndent(j.snapshotForState(state), "", "  ")
+		stdout, stderr, err := readJobTails(j, state, a.MaxBytes)
+		if err != nil {
+			return toolOutput{}, jobOutputUnavailable()
+		}
 		stdout = filterLines(stripAnsi(stdout), a.Grep, a.IgnoreCase)
 		stderr = filterLines(stripAnsi(stderr), a.Grep, a.IgnoreCase)
 		text := fmt.Sprintf("%s\n\n[stdout]\n%s\n[stderr]\n%s", string(meta), stdout, stderr)
@@ -86,47 +100,147 @@ func handleJobQuery(ctx context.Context, s *server, args json.RawMessage) (toolO
 	if a.ErrOffset != nil {
 		errOff = *a.ErrOffset
 	}
-	stdout, nextOut, totalOut, moreOut := readFrom(j.OutPath, outOff, a.MaxBytes)
-	stderr, nextErr, totalErr, moreErr := readFrom(j.ErrPath, errOff, a.MaxBytes/2)
+	stdout, err := readJobStream(j.OutPath, outOff, a.MaxBytes, state.ended, state.stdoutBytes)
+	if err != nil {
+		return toolOutput{}, jobOutputUnavailable()
+	}
+	stderr, err := readJobStream(j.ErrPath, errOff, max(1, a.MaxBytes/2), state.ended, state.stderrBytes)
+	if err != nil {
+		return toolOutput{}, jobOutputUnavailable()
+	}
 
-	j.mu.Lock()
-	status := j.Status
-	exitCode := j.ExitCode
-	ended := !j.EndedAt.IsZero()
-	durationMS := j.EndedAt.Sub(j.StartedAt).Milliseconds()
-	j.mu.Unlock()
-
-	stdout = filterLines(stdout, a.Grep, a.IgnoreCase)
-	stderr = filterLines(stderr, a.Grep, a.IgnoreCase)
+	stdout.Data = stripAnsi(filterLines(stdout.Data, a.Grep, a.IgnoreCase))
+	stderr.Data = stripAnsi(filterLines(stderr.Data, a.Grep, a.IgnoreCase))
 
 	payload := map[string]any{
-		"job_id": j.ID,
-		"status": status,
-		"done":   ended,
-		"stdout": map[string]any{
-			"data":        stripAnsi(stdout),
-			"next_offset": nextOut,
-			"total_bytes": totalOut,
-			"has_more":    moreOut,
-		},
-		"stderr": map[string]any{
-			"data":        stripAnsi(stderr),
-			"next_offset": nextErr,
-			"total_bytes": totalErr,
-			"has_more":    moreErr,
-		},
+		"job_id":          j.ID,
+		"status":          state.status,
+		"done":            state.ended,
+		"output_complete": state.ended && !stdout.HasMore && !stderr.HasMore,
+		"stdout":          stdout,
+		"stderr":          stderr,
 	}
 	if a.Grep != "" {
 		payload["grep"] = a.Grep
 		payload["grep_note"] = "only matching lines are returned; offsets still advance over the whole stream"
 	}
-	if ended {
-		payload["exit_code"] = exitCode
-		payload["duration_ms"] = durationMS
+	if state.ended {
+		payload["exit_code"] = state.exitCode
+		payload["duration_ms"] = state.durationMS
 	}
 
 	b, _ := json.MarshalIndent(payload, "", "  ")
 	return toolOutput{Text: string(b)}, nil
+}
+
+type jobStreamPage struct {
+	Data       string `json:"data"`
+	NextOffset int64  `json:"next_offset"`
+	TotalBytes int64  `json:"total_bytes"`
+	HasMore    bool   `json:"has_more"`
+}
+
+func jobOutputUnavailable() *toolError {
+	return errf("job_output_unavailable", "job output could not be read")
+}
+
+func openJobStream(path string, ended bool, finalSize int64) (*os.File, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	size := info.Size()
+	if ended {
+		if size < finalSize {
+			_ = f.Close()
+			return nil, 0, io.ErrUnexpectedEOF
+		}
+		size = finalSize
+	}
+	return f, size, nil
+}
+
+func readJobStream(path string, offset int64, budget int, ended bool, finalSize int64) (jobStreamPage, error) {
+	f, size, err := openJobStream(path, ended, finalSize)
+	if err != nil {
+		return jobStreamPage{}, err
+	}
+	defer f.Close()
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > size {
+		offset = size
+	}
+	page := jobStreamPage{NextOffset: offset, TotalBytes: size}
+	if offset == size {
+		return page, nil
+	}
+
+	remaining := size - offset
+	count := min(int64(max(1, budget)), remaining)
+	buf := make([]byte, count)
+	if _, err := f.ReadAt(buf, offset); err != nil {
+		return jobStreamPage{}, err
+	}
+	text, consumed := decodeChunk(buf)
+	if consumed == 0 && count < utf8.UTFMax && count < remaining {
+		// A tiny budget may not contain one whole UTF-8/GB18030 character.
+		// Peek at most one character so the cursor still moves.
+		count = min(int64(utf8.UTFMax), remaining)
+		buf = make([]byte, count)
+		if _, err := f.ReadAt(buf, offset); err != nil {
+			return jobStreamPage{}, err
+		}
+		text, consumed = decodeChunk(buf)
+	}
+	if ended && offset+count == size && consumed < len(buf) {
+		// No future bytes can complete a truncated final character.
+		text += "\uFFFD"
+		consumed = len(buf)
+	}
+	page.Data = text
+	page.NextOffset += int64(consumed)
+	page.HasMore = page.NextOffset < page.TotalBytes
+	return page, nil
+}
+
+func readJobTail(path string, budget int, ended bool, finalSize int64) (string, error) {
+	f, size, err := openJobStream(path, ended, finalSize)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	n := min(size, int64(max(1, budget)))
+	if n == 0 {
+		return "", nil
+	}
+	buf := make([]byte, n)
+	if _, err := f.ReadAt(buf, size-n); err != nil {
+		return "", err
+	}
+	text := decodeOutput(buf)
+	if n < size {
+		text = "... (earlier output omitted)\n" + text
+	}
+	return text, nil
+}
+
+func readJobTails(j *job, state jobState, budget int) (string, string, error) {
+	if state.outputErr {
+		return "", "", jobOutputUnavailable()
+	}
+	stdout, err := readJobTail(j.OutPath, budget, state.ended, state.stdoutBytes)
+	if err != nil {
+		return "", "", err
+	}
+	stderr, err := readJobTail(j.ErrPath, budget/2, state.ended, state.stderrBytes)
+	return stdout, stderr, err
 }
 
 // waitForJobOutput blocks until the job finishes, either stream grows past the
@@ -214,5 +328,3 @@ func fileSize(path string) int64 {
 	}
 	return info.Size()
 }
-
-var _ = fmt.Sprint

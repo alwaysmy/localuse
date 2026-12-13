@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +43,7 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 	if baseErr != nil {
 		return toolOutput{}, baseErr
 	}
+	observeWorkspace(ctx, s.workspaceLabel(base))
 
 	s.patchMu.Lock()
 	defer s.patchMu.Unlock()
@@ -89,7 +91,7 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 			if op.ExpectedSHA256 != "" {
 				got := sha256Hex(before)
 				want := strings.ToLower(strings.TrimPrefix(op.ExpectedSHA256, "sha256:"))
-				if !strings.HasPrefix(got, want) {
+				if (len(want) != 16 && len(want) != 64) || !strings.HasPrefix(got, want) {
 					return toolOutput{}, errf("sha_mismatch",
 						"%s changed since it was read (expected %s, found %s); re-read the file before patching",
 						s.relative(abs), want, got[:16])
@@ -150,35 +152,74 @@ func handleApplyPatch(ctx context.Context, s *server, args json.RawMessage) (too
 		plan = append(plan, resolved{op: op, abs: abs, before: before, after: after, existed: existed})
 	}
 
-	// Phase 2: snapshot, then write atomically. If a write fails midway, restore.
-	paths := make([]string, 0, len(plan))
+	// Keep exact preimages and expected postimages before the first write.
+	// A prepared snapshot is not an advertised, reusable rollback point.
+	sources := make([]snapshotSource, 0, len(plan))
 	for _, p := range plan {
-		paths = append(paths, p.abs)
+		sources = append(sources, snapshotSource{path: p.abs, before: p.before, existed: p.existed, afterSHA256: sha256Hex(p.after)})
 	}
-	snap, err := s.createSnapshot("apply_patch", paths)
+	snap, err := s.createSnapshot(base, clientFromContext(ctx), sources)
 	if err != nil {
 		return toolOutput{}, errf("snapshot_failed", "%v", err)
 	}
+	observeSnapshot(ctx, snap.ID)
 
 	var written []string
-	afterHashes := make(map[string]string, len(plan))
 	for i, p := range plan {
-		if err := atomicWrite(p.abs, p.after); err != nil {
-			_, _, _ = s.restoreSnapshot(snap)
-			return toolOutput{}, errf("write_failed", "%s: %v (all edits rolled back)", s.relative(p.abs), err)
+		entry := snap.Entries[i]
+		if err := ctx.Err(); err != nil {
+			return toolOutput{}, s.undoPatchWrites(snap, i, "patch_canceled", err)
 		}
-		h := sha256Hex(p.after)
-		afterHashes[p.abs] = h
+		if err := s.validateSnapshotTarget(snap, entry); err != nil {
+			return toolOutput{}, s.undoPatchWrites(snap, i, "patch_conflict", err)
+		}
+		if !matchesPatchPreimage(p.abs, p.before, p.existed) {
+			return toolOutput{}, s.undoPatchWrites(snap, i, "patch_conflict", fmt.Errorf("%s changed before it could be written", entry.Rel))
+		}
+		if err := atomicWrite(p.abs, p.after); err != nil {
+			return toolOutput{}, s.undoPatchWrites(snap, i, "write_failed", fmt.Errorf("%s: %w", entry.Rel, err))
+		}
 		action := "edited"
 		if !p.existed {
 			action = "created"
 		}
-		written = append(written, fmt.Sprintf("%s %s (%+d bytes, %d total, sha256:%s)", action, s.relative(p.abs), len(p.after)-len(p.before), len(p.after), h[:16]))
-		_ = i
+		written = append(written, fmt.Sprintf("%s %s (%+d bytes, %d total, sha256:%s)", action, entry.Rel, len(p.after)-len(p.before), len(p.after), entry.AfterSHA256[:16]))
 	}
-	_ = s.updateSnapshotAfterHashes(snap, afterHashes)
+	snap.State = "ready"
+	if err := saveSnapshotManifest(snap); err != nil {
+		return toolOutput{}, s.undoPatchWrites(snap, len(plan), "snapshot_failed", fmt.Errorf("could not finalize snapshot: %w", err))
+	}
 
 	return toolOutput{Text: fmt.Sprintf("snapshot: %s\n%s", snap.ID, strings.Join(written, "\n"))}, nil
+}
+
+func matchesPatchPreimage(path string, before []byte, existed bool) bool {
+	if !existed {
+		_, err := os.Lstat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	current, err := os.ReadFile(path)
+	return err == nil && sha256Hex(current) == sha256Hex(before)
+}
+
+func summarizeRecovery(restored, removed []string) string {
+	return fmt.Sprintf("restored %d file(s) [%s]; removed %d created file(s) [%s]",
+		len(restored), strings.Join(restored, ", "), len(removed), strings.Join(removed, ", "))
+}
+
+func (s *server) undoPatchWrites(snap *snapshotManifest, count int, code string, cause error) *toolError {
+	restored, removed, restoreErr := s.restoreSnapshotEntries(snap, snap.Entries[:count], false)
+	snap.State = "rolled_back"
+	if restoreErr != nil {
+		snap.State = "recovery_required"
+	}
+	saveErr := saveSnapshotManifest(snap)
+	report := summarizeRecovery(restored, removed)
+	if restoreErr != nil || saveErr != nil {
+		return errf("recovery_required", "patch error: %v; %s; snapshot %s needs review: %v",
+			cause, report, snap.ID, errors.Join(restoreErr, saveErr))
+	}
+	return errf(code, "patch error: %v; %s; snapshot %s had no outstanding edits", cause, report, snap.ID)
 }
 
 func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
@@ -186,7 +227,9 @@ func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolO
 		SnapshotID string `json:"snapshot_id"`
 		Force      bool   `json:"force"`
 	}
-	_ = json.Unmarshal(args, &a)
+	if err := json.Unmarshal(args, &a); err != nil {
+		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
+	}
 
 	snapID := strings.TrimSpace(a.SnapshotID)
 	if snapID == "" || snapID == "last" {
@@ -198,7 +241,24 @@ func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolO
 
 	snap, err := s.loadSnapshot(snapID)
 	if err != nil {
-		return toolOutput{}, errf("snapshot_not_found", "%v", err)
+		return toolOutput{}, errf("snapshot_not_found", "unknown snapshot")
+	}
+	if snap.ownerID() != clientFromContext(ctx) {
+		s.auditRequest(ctx, auditRecord{Event: "snapshot_access_denied", Code: "not_owner"})
+		return toolOutput{}, errf("snapshot_not_found", "unknown snapshot")
+	}
+	observeSnapshot(ctx, snap.ID)
+	observeWorkspace(ctx, s.workspaceLabel(filepath.Dir(snap.TrashDir)))
+	if snap.State != "" && snap.State != "ready" {
+		if snap.State == "rolled_back" {
+			return toolOutput{}, errf("snapshot_already_rolled_back", "snapshot %s has already been rolled back", snap.ID)
+		}
+		return toolOutput{}, errf("recovery_required", "snapshot %s was not finalized; inspect its backups before attempting recovery", snap.ID)
+	}
+	for _, entry := range snap.Entries {
+		if err := s.validateSnapshotTarget(snap, entry); err != nil {
+			return toolOutput{}, errf("invalid_snapshot", "%v", err)
+		}
 	}
 	if !a.Force {
 		if modified := verifySnapshotBeforeRestore(snap); len(modified) > 0 {
@@ -206,9 +266,14 @@ func handleRollback(ctx context.Context, s *server, args json.RawMessage) (toolO
 		}
 	}
 
-	restored, removed, err := s.restoreSnapshot(snap)
+	restored, removed, err := s.restoreSnapshotEntries(snap, snap.Entries, a.Force)
+	snap.State = "rolled_back"
 	if err != nil {
-		return toolOutput{}, errf("rollback_failed", "%v", err)
+		snap.State = "recovery_required"
+	}
+	if saveErr := saveSnapshotManifest(snap); err != nil || saveErr != nil {
+		return toolOutput{}, errf("recovery_required", "rollback of snapshot %s: %s; review required: %v",
+			snap.ID, summarizeRecovery(restored, removed), errors.Join(err, saveErr))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "rolled back snapshot %s (created %s)\n", snap.ID, snap.CreatedAt)
@@ -248,8 +313,6 @@ func toCRLF(s string) string {
 func normalizeNewlines(s string) string {
 	return strings.ReplaceAll(s, string([]byte{13, 10}), string(rune(10)))
 }
-
-var _ = filepath.Separator
 
 // introducesRedactedPlaceholder reports whether newText introduces any line
 // containing a redaction placeholder that was not already present in oldText.

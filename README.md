@@ -49,23 +49,20 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
   so key names, operators and quotes survive and the output stays valid JSON.
   `apply_patch` already refuses to write a *new* `[REDACTED]` back to disk.
 
-## Tools (13, or 12 without Everything)
+## Tools (10, or 9 without Everything)
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `workspace_info` | read-only | tree + git status + diff stat |
-| `read` | read-only | one file (`path`) or up to 8 (`files`) with line ranges, returns `sha256:<16hex>`; sniffs magic bytes and returns images as MCP image blocks, video/PDF via a one-shot `download_url` |
+| `workspace_info` | read-only | workspace overview (1-line git summary + top-level entries), list workspaces when omitted, or register a new workspace via `add_path`/`add_name` when enabled in `/ui` |
+| `read` | read-only | one file (`path`) or up to 8 (`files`) with line ranges, returns `sha256:<16hex>`; sniffs magic bytes and returns images as inline MCP image blocks + temporary `download_url`, and video/PDF via temporary `download_url` |
 | `search_code` | read-only | regex, glob, context, hit cap |
-| `git_diff` | read-only | working tree / staged / base ref |
-| `list_models` | read-only | configured model profiles with capability descriptions |
 | `find_files` | read-only | whole-machine filename search via the local Everything index (only when `-everything-url` resolves) |
-| `apply_patch` | destructive | atomic multi-file edit, CAS via `expected_sha256`, create/append |
-| `rollback` | destructive | restore the latest (or named) snapshot |
-| `shell_exec` | destructive, open-world | run a command, wait briefly, hand back a `job_id` if still running |
-| `job_start` | destructive, open-world | background command or a model profile |
+| `list_models` | read-only | configured local agent profiles plus live models discovered from Magpie |
 | `job_query` | read-only | status / exit code / output by byte offset / long-poll / `grep` filter |
-| `job_input` | destructive | write to a running job's stdin |
-| `job_cancel` | destructive | terminate the whole process tree |
+| `apply_patch` | destructive | per-file replacement edits with recovery snapshot & best-effort rollback, CAS via `expected_sha256` (16-char prefix or full 64-char), create/append |
+| `rollback` | destructive | restore a specific `apply_patch` snapshot (`snapshot_id` required, hash-guarded) |
+| `shell` | destructive, open-world | run a shell command (waits briefly, continues in background with `job_id` if still running) or launch a local CLI agent `profile` with optional Magpie `model` override |
+| `job_control` | destructive | write to a running job's stdin (`action="input"`) or terminate its process tree (`action="cancel"`) |
 
 Read tools carry `readOnlyHint: true` (no confirmation in clients that honour hints).
 Writes and commands carry `destructiveHint` / `openWorldHint`.

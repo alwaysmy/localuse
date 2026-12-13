@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,6 +113,8 @@ func filteredEnv() []string {
 type job struct {
 	ID        string    `json:"id"`
 	Workspace string    `json:"workspace,omitempty"`
+	Owner     string    `json:"-"`
+	RequestID string    `json:"-"`
 	Command   string    `json:"command"`
 	Cwd       string    `json:"cwd"`
 	Shell     string    `json:"shell"`
@@ -131,53 +134,99 @@ type job struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
 	closeOnce sync.Once
+
+	cancelRequested bool
+	finalStdout     int64
+	finalStderr     int64
+	outputErr       bool
+}
+
+func (j *job) ownerID() string {
+	if j.Owner == "" {
+		return legacyClientID
+	}
+	return j.Owner
+}
+
+type jobState struct {
+	status      string
+	ended       bool
+	exitCode    int
+	durationMS  int64
+	stdoutBytes int64
+	stderrBytes int64
+	outputErr   bool
+	endedAt     time.Time
+}
+
+func (j *job) outputState() jobState {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	state := jobState{status: j.Status, ended: !j.EndedAt.IsZero(), exitCode: j.ExitCode,
+		stdoutBytes: j.finalStdout, stderrBytes: j.finalStderr, outputErr: j.outputErr, endedAt: j.EndedAt}
+	if state.ended {
+		state.durationMS = j.EndedAt.Sub(j.StartedAt).Milliseconds()
+	}
+	return state
+}
+
+type finishedJob struct {
+	id      string
+	endedAt time.Time
 }
 
 type jobManager struct {
-	mu        sync.Mutex
-	jobs      map[string]*job
-	order     []string // job IDs in start order; used for retention eviction
-	dir       string
-	maxJobs   int
-	maxRetain int
-	seq       int
-	runningN  int
+	mu           sync.Mutex
+	jobs         map[string]*job
+	finished     []finishedJob // published completion order, not launch order
+	readers      map[string]int
+	expired      map[string]string // bounded tombstones: job ID -> former owner
+	expiredOrder []string
+	dir          string
+	maxJobs      int
+	maxRetain    int
+	maxRecords   int
+	minRetention time.Duration
+	runningN     int // also counts reservations that have not started the process
 }
 
-// maxRetainedJobs caps how many finished jobs stay in the table. Eviction
-// removes the oldest finished job and deletes its .out/.err files; running
-// jobs are never evicted.
-const maxRetainedJobs = 50
+const (
+	maxRetainedJobs         = 50
+	minFinishedJobRetention = 2 * time.Minute
+	hardRetainedJobLimit    = 256
+)
 
 func newJobManager(dir string, maxConcurrent int) (*jobManager, error) {
 	if maxConcurrent <= 0 {
-		maxConcurrent = 4
+		maxConcurrent = 256
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &jobManager{jobs: map[string]*job{}, dir: dir, maxJobs: maxConcurrent, maxRetain: maxRetainedJobs}, nil
+	return &jobManager{
+		jobs: map[string]*job{}, readers: map[string]int{}, expired: map[string]string{},
+		dir: dir, maxJobs: maxConcurrent, maxRetain: maxRetainedJobs,
+		maxRecords: hardRetainedJobLimit + maxConcurrent, minRetention: minFinishedJobRetention,
+	}, nil
 }
 
-func (m *jobManager) start(s *server, command, cwd, shellName string, timeout time.Duration, interactive bool) (*job, error) {
+func (m *jobManager) start(ctx context.Context, s *server, workspace, command, cwd, shellName string, timeout time.Duration, interactive bool) (*job, error) {
 	spec, err := resolveShell(shellName, interactive)
 	if err != nil {
 		return nil, err
 	}
-	return m.startCmd(s, spec.Path, spec.Args(command), command, spec.Name, cwd, timeout, interactive)
+	return m.startCmd(ctx, s, workspace, spec.Path, spec.Args(command), command, spec.Name, cwd, timeout, interactive, false, "", "")
 }
 
-// startArgv runs a prepared argv directly, bypassing the shell. Used by
-// profile-based job_start. shellName is recorded for display only.
-func (m *jobManager) startArgv(s *server, argv []string, cwd string, timeout time.Duration, interactive bool, shellName string) (*job, error) {
+// startArgv runs a prepared profile command directly, bypassing the shell.
+func (m *jobManager) startArgv(ctx context.Context, s *server, workspace string, argv []string, cwd string, timeout time.Duration, interactive bool, profileName, modelName string) (*job, error) {
 	if len(argv) == 0 {
 		return nil, fmt.Errorf("argv is empty")
 	}
-	display := strings.Join(argv, " ")
-	return m.startCmd(s, argv[0], argv[1:], display, shellName, cwd, timeout, interactive)
+	return m.startCmd(ctx, s, workspace, argv[0], argv[1:], strings.Join(argv, " "), profileName, cwd, timeout, interactive, true, profileName, modelName)
 }
 
-func (m *jobManager) startCmd(s *server, path string, args []string, command, shellLabel, cwd string, timeout time.Duration, interactive bool) (*job, error) {
+func (m *jobManager) startCmd(caller context.Context, s *server, workspace, path string, args []string, command, shellLabel, cwd string, timeout time.Duration, interactive, profile bool, profileName, modelName string) (*job, error) {
 	if cwd == "" {
 		cwd = s.defaultRoot()
 	}
@@ -191,70 +240,77 @@ func (m *jobManager) startCmd(s *server, path string, args []string, command, sh
 	}
 
 	m.mu.Lock()
+	m.evictLocked(time.Now())
 	if m.runningN >= m.maxJobs {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("too many running jobs (%d); cancel one or wait", m.maxJobs)
+		return nil, errf("jobs_busy", "running-job capacity reached (%d); wait for a job to finish", m.maxJobs)
 	}
-	m.seq++
-	id := fmt.Sprintf("job-%s-%03d", time.Now().Format("20060102-150405"), m.seq)
+	if len(m.finished)+m.runningN >= m.maxRecords {
+		m.mu.Unlock()
+		return nil, errf("jobs_retention_full", "retained output capacity reached; retry after the minimum retention window")
+	}
 	m.runningN++
-	m.order = append(m.order, id)
 	m.mu.Unlock()
 
+	// The HTTP caller's context ends when a request or connection ends; this
+	// detached job is instead bounded by its own wall-clock lifetime.
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	// hiddenCmd applies sysProcAttr(), so every job also gets CREATE_NO_WINDOW:
-	// a GUI-subsystem server has no console to inherit, and a child without the
-	// flag would allocate a visible one.
+	started := false
+	defer func() {
+		if !started {
+			cancel()
+			m.mu.Lock()
+			m.runningN--
+			m.mu.Unlock()
+		}
+	}()
+
+	id := "job-" + time.Now().UTC().Format("20060102-150405") + "-" + randomHex(16)
 	cmd := hiddenCmd(ctx, path, args...)
 	cmd.Dir = absCwd
 	cmd.Env = filteredEnv()
 
 	outPath := filepath.Join(m.dir, id+".out")
 	errPath := filepath.Join(m.dir, id+".err")
-	outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
-		m.mu.Lock()
-		m.runningN--
-		m.mu.Unlock()
-		cancel()
 		return nil, err
 	}
-	errFile, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	defer func() {
+		if !started {
+			_ = outFile.Close()
+			_ = os.Remove(outPath)
+		}
+	}()
+	errFile, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
-		outFile.Close()
-		m.mu.Lock()
-		m.runningN--
-		m.mu.Unlock()
-		cancel()
 		return nil, err
 	}
+	defer func() {
+		if !started {
+			_ = errFile.Close()
+			_ = os.Remove(errPath)
+		}
+	}()
 	cmd.Stdout = outFile
 	cmd.Stderr = errFile
-	// Non-interactive jobs get NUL as stdin so the child sees immediate EOF.
-	// A kept-open stdin pipe makes PowerShell shims (pi.ps1 and friends) take
-	// their $input-draining branch and hang forever waiting for input that
-	// never comes. Interactive jobs keep a real pipe for job_input.
+
+	// Non-interactive commands see EOF immediately. Only explicitly interactive
+	// jobs retain a parent-side pipe for job_control(action="input").
 	var stdinPipe io.WriteCloser
 	if interactive {
 		stdinPipe, err = cmd.StdinPipe()
 		if err != nil {
-			outFile.Close()
-			errFile.Close()
-			m.mu.Lock()
-			m.runningN--
-			m.mu.Unlock()
-			cancel()
 			return nil, err
 		}
+		defer func() {
+			if !started {
+				_ = stdinPipe.Close()
+			}
+		}()
 	} else {
 		nul, err := os.Open(os.DevNull)
 		if err != nil {
-			outFile.Close()
-			errFile.Close()
-			m.mu.Lock()
-			m.runningN--
-			m.mu.Unlock()
-			cancel()
 			return nil, err
 		}
 		cmd.Stdin = nul
@@ -262,77 +318,113 @@ func (m *jobManager) startCmd(s *server, path string, args []string, command, sh
 	}
 
 	j := &job{
-		ID:        id,
-		Command:   command,
-		Cwd:       absCwd,
-		Shell:     shellLabel,
-		Status:    "running",
-		StartedAt: time.Now(),
-		OutPath:   outPath,
-		ErrPath:   errPath,
-		stdin:     stdinPipe,
-		cancel:    cancel,
-		done:      make(chan struct{}),
+		ID: id, Owner: clientFromContext(caller), Workspace: workspace,
+		Command: command, Cwd: absCwd, Shell: shellLabel, Status: "running",
+		StartedAt: time.Now(), OutPath: outPath, ErrPath: errPath,
+		stdin: stdinPipe, cancel: cancel, done: make(chan struct{}),
 	}
-
-	if err := cmd.Start(); err != nil {
-		outFile.Close()
-		errFile.Close()
-		cancel()
-		m.mu.Lock()
-		m.runningN--
-		m.mu.Unlock()
+	if trace := traceFromContext(caller); trace != nil {
+		j.RequestID = trace.id
+	}
+	if err := caller.Err(); err != nil {
 		return nil, err
 	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	started = true
 	j.pid = cmd.Process.Pid
 	if jobObj, jobErr := newJobObject(); jobErr == nil && jobObj != 0 {
-		// Assign before publishing the handle so cancel cannot race the bind.
+		// Store before publishing the job. Only the waiter closes the handle.
 		_ = assignToJob(jobObj, j.pid)
-		j.mu.Lock()
 		j.jobObj = jobObj
-		j.mu.Unlock()
 	}
 
+	observeJob(caller, j)
+	kind := "command"
+	auditRec := auditRecord{
+		Event:     "job_started",
+		ClientID:  j.Owner,
+		RequestID: j.RequestID,
+		Workspace: j.Workspace,
+		JobID:     id,
+		Status:    "running",
+		Code:      kind,
+		OK:        true,
+	}
+	if profile {
+		auditRec.Code = "profile"
+		auditRec.Profile = profileName
+		auditRec.Model = modelName
+	} else {
+		redacted, _ := redactText(command, s.currentKey())
+		flat := strings.Join(strings.Fields(redacted), " ")
+		auditRec.Command = truncate(flat, 120)
+	}
+	s.writeAudit(auditRec)
 	m.mu.Lock()
 	m.jobs[id] = j
 	m.mu.Unlock()
 
 	go func() {
 		waitErr := cmd.Wait()
-		outFile.Close()
-		errFile.Close()
+		// With a Windows Job Object this also ends any bound descendants.
+		// Stop the tree before capturing the lengths clients are allowed to read.
+		closeJobObject(j)
+		outInfo, outErr := outFile.Stat()
+		errInfo, errErr := errFile.Stat()
+		outClose, errClose := outFile.Close(), errFile.Close()
 		if stdinPipe != nil {
 			_ = stdinPipe.Close()
 		}
 
 		j.mu.Lock()
-		if ctx.Err() == context.DeadlineExceeded {
-			j.Status = "timed_out"
-		} else if ctx.Err() == context.Canceled {
-			j.Status = "canceled"
-		} else if waitErr != nil {
-			j.Status = "failed"
-		} else {
+		switch {
+		case waitErr == nil:
 			j.Status = "succeeded"
+		case ctx.Err() == context.DeadlineExceeded:
+			j.Status = "timed_out"
+		case ctx.Err() == context.Canceled:
+			j.Status = "canceled"
+		default:
+			j.Status = "failed"
 		}
+		j.ExitCode = -1
 		if cmd.ProcessState != nil {
 			j.ExitCode = cmd.ProcessState.ExitCode()
 		}
 		j.EndedAt = time.Now()
+		j.outputErr = outErr != nil || errErr != nil || outClose != nil || errClose != nil
+		if outErr == nil {
+			j.finalStdout = outInfo.Size()
+		}
+		if errErr == nil {
+			j.finalStderr = errInfo.Size()
+		}
+		status, code, endedAt := j.Status, j.ExitCode, j.EndedAt
+		outputErr := j.outputErr
 		j.mu.Unlock()
+
+		rec := auditRecord{Event: "job_finished", ClientID: j.Owner, RequestID: j.RequestID,
+			Workspace: j.Workspace, JobID: id, Status: status, ExitCode: &code,
+			Duration: endedAt.Sub(j.StartedAt).Milliseconds(), OK: status == "succeeded" && !outputErr}
+		if outputErr {
+			rec.Code = "job_output_unavailable"
+		}
+		s.writeAudit(rec)
 
 		m.mu.Lock()
 		m.runningN--
-		m.evictLocked()
+		m.finished = append(m.finished, finishedJob{id: id, endedAt: time.Now()})
+		close(j.done)
+		m.evictLocked(time.Now())
 		m.mu.Unlock()
 		cancel()
-		closeJobObject(j)
-		close(j.done)
 	}()
-
 	return j, nil
 }
 
+// get/list without a principal are only for the trusted local operator UI.
 func (m *jobManager) get(id string) (*job, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -340,65 +432,113 @@ func (m *jobManager) get(id string) (*job, bool) {
 	return j, ok
 }
 
-// evictLocked drops the oldest finished jobs once the retained count exceeds
-// maxRetain, deleting their output files. Running jobs are never evicted.
-// Callers must hold m.mu.
-func (m *jobManager) evictLocked() {
-	finished := make([]string, 0, len(m.order))
-	for _, id := range m.order {
-		j, ok := m.jobs[id]
-		if !ok {
-			continue
-		}
-		j.mu.Lock()
-		done := j.Status != "running"
-		j.mu.Unlock()
-		if done {
-			finished = append(finished, id)
-		}
-	}
-	excess := len(finished) - m.maxRetain
-	if excess <= 0 {
-		return
-	}
-	drop := make(map[string]bool, excess)
-	for _, id := range finished[:excess] {
-		drop[id] = true
-	}
-	kept := m.order[:0]
-	for _, id := range m.order {
-		if drop[id] {
-			if j, ok := m.jobs[id]; ok {
-				_ = os.Remove(j.OutPath)
-				_ = os.Remove(j.ErrPath)
-				delete(m.jobs, id)
-			}
-			continue
-		}
-		kept = append(kept, id)
-	}
-	m.order = kept
+func (m *jobManager) list() []*job {
+	return m.listOwned("")
 }
 
-func (m *jobManager) list() []*job {
+func (m *jobManager) listOwned(owner string) []*job {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]*job, 0, len(m.jobs))
 	for _, j := range m.jobs {
-		out = append(out, j)
+		if owner == "" || j.ownerID() == owner {
+			out = append(out, j)
+		}
 	}
 	return out
 }
 
+// acquireOwned pins the output until the request (including long poll) is done.
+func (s *server) acquireOwnedJob(ctx context.Context, id string) (*job, func(), error) {
+	if s.jobs == nil {
+		return nil, nil, errf("jobs_unavailable", "job manager is not initialized")
+	}
+	m := s.jobs
+	owner := clientFromContext(ctx)
+	m.mu.Lock()
+	j := m.jobs[id]
+	oldOwner := m.expired[id]
+	if j != nil && j.ownerID() == owner {
+		m.readers[id]++
+		m.mu.Unlock()
+		observeJob(ctx, j)
+		return j, func() {
+			m.mu.Lock()
+			m.readers[id]--
+			if m.readers[id] == 0 {
+				delete(m.readers, id)
+			}
+			m.evictLocked(time.Now())
+			m.mu.Unlock()
+		}, nil
+	}
+	m.mu.Unlock()
+	if oldOwner == owner {
+		return nil, nil, errf("job_expired", "job output has expired")
+	}
+	if j != nil || oldOwner != "" {
+		// Attribute the denial without giving this client or the log entry
+		// another owner's job ID, workspace, command or identity.
+		s.auditRequest(ctx, auditRecord{Event: "job_access_denied", Code: "not_owner"})
+	}
+	return nil, nil, errf("job_not_found", "unknown job")
+}
+
+// Reclaim completed work oldest-first only above the soft count and after
+// the minimum download window. A busy reader wins over eviction.
+func (m *jobManager) evictLocked(now time.Time) {
+	excess := len(m.finished) - m.maxRetain
+	if excess <= 0 {
+		return
+	}
+	kept := m.finished[:0]
+	for _, done := range m.finished {
+		if excess == 0 || now.Sub(done.endedAt) < m.minRetention || m.readers[done.id] > 0 {
+			kept = append(kept, done)
+			continue
+		}
+		if j := m.jobs[done.id]; j != nil {
+			for _, path := range []string{j.OutPath, j.ErrPath} {
+				if path != "" {
+					if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+						log.Printf("cannot remove expired output for %s: %v", done.id, err)
+					}
+				}
+			}
+			delete(m.jobs, done.id)
+			m.expired[done.id] = j.ownerID()
+			m.expiredOrder = append(m.expiredOrder, done.id)
+			if len(m.expiredOrder) > hardRetainedJobLimit {
+				delete(m.expired, m.expiredOrder[0])
+				m.expiredOrder = m.expiredOrder[1:]
+			}
+		}
+		excess--
+	}
+	m.finished = kept
+}
+
 func (j *job) snapshot() map[string]any {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	return j.snapshotForState(j.outputState())
+}
+
+const maxJobCommandSummaryRunes = 240
+
+func truncateJobCommand(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return fmt.Sprintf("%s... (%d chars)", string(r[:maxRunes]), len(r))
+}
+
+func (j *job) snapshotForState(state jobState) map[string]any {
 	payload := map[string]any{
 		"job_id":     j.ID,
-		"command":    j.Command,
+		"command":    truncateJobCommand(j.Command, maxJobCommandSummaryRunes),
 		"cwd":        j.Cwd,
 		"shell":      j.Shell,
-		"status":     j.Status,
+		"status":     state.status,
 		"started_at": j.StartedAt.Format(time.RFC3339),
 		"out_path":   j.OutPath,
 		"err_path":   j.ErrPath,
@@ -406,87 +546,29 @@ func (j *job) snapshot() map[string]any {
 	if j.Workspace != "" {
 		payload["workspace"] = j.Workspace
 	}
-	if !j.EndedAt.IsZero() {
-		payload["exit_code"] = j.ExitCode
-		payload["ended_at"] = j.EndedAt.Format(time.RFC3339)
-		payload["duration_ms"] = j.EndedAt.Sub(j.StartedAt).Milliseconds()
+	if state.ended {
+		payload["exit_code"] = state.exitCode
+		payload["ended_at"] = state.endedAt.Format(time.RFC3339)
+		payload["duration_ms"] = state.durationMS
 	}
 	return payload
 }
 
-func readTail(path string, budget int) (string, bool, int64) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", false, 0
-	}
-	size := info.Size()
-	if budget <= 0 {
-		budget = 16384
-	}
-	if size <= int64(budget) {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return "", false, size
-		}
-		return decodeOutput(raw), false, size
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", false, size
-	}
-	defer f.Close()
-	offset := size - int64(budget)
-	buf := make([]byte, budget)
-	if _, err := f.ReadAt(buf, offset); err != nil {
-		return "", false, size
-	}
-	return "... (earlier output omitted)\n" + decodeOutput(buf), true, size
-}
-
-// readFrom returns output starting at offset, capped at budget bytes. The
-// returned next offset is always safe to pass back on the next poll: when the
-// budget cuts a multi-byte character, it backs off to a valid boundary.
-func readFrom(path string, offset int64, budget int) (data string, next int64, total int64, truncated bool) {
-	info, err := os.Stat(path)
+func readFrom(path string, offset int64, budget int) (string, int64, int64, bool) {
+	page, err := readJobStream(path, offset, budget, false, 0)
 	if err != nil {
 		return "", offset, 0, false
 	}
-	total = info.Size()
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > total {
-		offset = total
-	}
-	if budget <= 0 {
-		budget = 16384
-	}
-	remaining := total - offset
-	if remaining <= 0 {
-		return "", offset, total, false
-	}
-	if remaining > int64(budget) {
-		remaining = int64(budget)
-		truncated = remaining < total-offset
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", offset, total, false
-	}
-	defer f.Close()
-	buf := make([]byte, remaining)
-	n, err := f.ReadAt(buf, offset)
-	if n <= 0 {
-		return "", offset, total, false
-	}
-	text, consumed := decodeChunk(buf[:n])
-	return text, offset + int64(consumed), total, truncated
+	return page.Data, page.NextOffset, page.TotalBytes, page.HasMore
 }
 
 func jobResult(j *job, budget int) toolOutput {
-	meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
-	stdout, _, _ := readTail(j.OutPath, budget)
-	stderr, _, _ := readTail(j.ErrPath, budget/2)
+	state := j.outputState()
+	meta, _ := json.MarshalIndent(j.snapshotForState(state), "", "  ")
+	stdout, stderr, err := readJobTails(j, state, budget)
+	if err != nil {
+		return toolOutput{Text: string(meta) + "\n\n[job_output_unavailable] retrieve the job status with job_query"}
+	}
 	text := fmt.Sprintf("%s\n\n[stdout]\n%s\n[stderr]\n%s", string(meta), stripAnsi(stdout), stripAnsi(stderr))
 	return toolOutput{Text: text}
 }
@@ -511,7 +593,7 @@ func (s *server) resolveJobWorkspaceCwd(workspace, cwd string) (wsName, absCwd s
 			return "", "", baseErr
 		}
 		if cwd == "" {
-			return ws, base, nil
+			return s.workspaceLabel(base), base, nil
 		}
 		resolved, rerr := s.resolvePathAt(base, cwd)
 		if rerr != nil {
@@ -520,7 +602,7 @@ func (s *server) resolveJobWorkspaceCwd(workspace, cwd string) (wsName, absCwd s
 		if !hasPathPrefix(resolved, base) {
 			return "", "", errf("invalid_path", "cwd %q must stay inside workspace %q", cwd, ws)
 		}
-		return ws, resolved, nil
+		return s.workspaceLabel(base), resolved, nil
 	}
 
 	if s.workspaces != nil {
@@ -531,10 +613,11 @@ func (s *server) resolveJobWorkspaceCwd(workspace, cwd string) (wsName, absCwd s
 				if rerr != nil {
 					return "", "", rerr
 				}
-				for _, e := range list {
-					if hasPathPrefix(resolved, e.Path) {
-						return e.Name, resolved, nil
-					}
+				if root := innermostWorkspace(resolved, s.currentRoots()); root != "" {
+					return s.workspaceLabel(root), resolved, nil
+				}
+				if s.externalPathsAllowed() {
+					return "external", resolved, nil
 				}
 			}
 			names := make([]string, 0, len(list))
@@ -555,6 +638,9 @@ func (s *server) resolveJobWorkspaceCwd(workspace, cwd string) (wsName, absCwd s
 	resolved, rerr := s.resolvePathAt(base, cwd)
 	if rerr != nil {
 		return "", "", rerr
+	}
+	if innermostWorkspace(resolved, s.currentRoots()) == "" && s.externalPathsAllowed() {
+		return "external", resolved, nil
 	}
 	return ws, resolved, nil
 }
@@ -589,6 +675,7 @@ func handleShell(ctx context.Context, s *server, args json.RawMessage) (toolOutp
 		return toolOutput{}, cwdErr
 	}
 
+	observeWorkspace(ctx, wsName)
 	profileName := strings.TrimSpace(a.Profile)
 	commandText := strings.TrimSpace(a.Command)
 	if profileName == "" && commandText == "" {
@@ -638,37 +725,29 @@ func handleShell(ctx context.Context, s *server, args json.RawMessage) (toolOutp
 		if !prof.isEnabled() {
 			return toolOutput{}, errf("profile_disabled", "profile %q is disabled in the console", profileName)
 		}
-		modelOverride := strings.TrimSpace(a.Model)
-		effModel := prof.Model
-		if modelOverride != "" {
-			effModel = modelOverride
-		}
-		argv, argvErr := prof.BuildArgvWithModel(a.Prompt, modelOverride)
+		argv, argvErr := prof.BuildArgvWithModel(a.Prompt, strings.TrimSpace(a.Model))
 		if argvErr != nil {
 			return toolOutput{}, errf("invalid_profile", "profile %q: %v", profileName, argvErr)
 		}
 		if err := s.checkCommandAllowedInCwd(strings.Join(prof.Command, " "), absCwd); err != nil {
 			return toolOutput{}, err
 		}
-		j, err = s.jobs.startArgv(s, argv, absCwd, lifetime, a.Interactive, profileName)
-		if err != nil {
-			return toolOutput{}, errf("exec_failed", "%v", err)
+		effectiveModel := strings.TrimSpace(a.Model)
+		if effectiveModel == "" {
+			effectiveModel = prof.Model
 		}
-		j.mu.Lock()
-		j.Workspace = wsName
-		j.mu.Unlock()
-		s.auditJobStart(profileName, effModel, j.ID)
+		j, err = s.jobs.startArgv(ctx, s, wsName, argv, absCwd, lifetime, a.Interactive, profileName, effectiveModel)
+		if err != nil {
+			return toolOutput{}, jobStartError(err)
+		}
 	} else {
 		if err := s.checkCommandAllowedInCwd(commandText, absCwd); err != nil {
 			return toolOutput{}, err
 		}
-		j, err = s.jobs.start(s, commandText, absCwd, s.shell, lifetime, a.Interactive)
+		j, err = s.jobs.start(ctx, s, wsName, commandText, absCwd, s.shell, lifetime, a.Interactive)
 		if err != nil {
-			return toolOutput{}, errf("exec_failed", "%v", err)
+			return toolOutput{}, jobStartError(err)
 		}
-		j.mu.Lock()
-		j.Workspace = wsName
-		j.mu.Unlock()
 	}
 
 	if waitMS == 0 {
@@ -683,11 +762,11 @@ func handleShell(ctx context.Context, s *server, args json.RawMessage) (toolOutp
 		return jobResult(j, 8192), nil
 	case <-timer.C:
 		pending := jobResult(j, 4096)
-		pending.Text += fmt.Sprintf("\n[job still running] job_id=%s; poll with job_query (offset-based) or stop it with job_control(action=\"cancel\")", j.ID)
+		pending.Text += fmt.Sprintf("\n[wait ended] job_id=%s; use job_query to get the current status and any remaining output", j.ID)
 		return pending, nil
 	case <-ctx.Done():
 		pending := jobResult(j, 4096)
-		pending.Text += fmt.Sprintf("\n[request ended] job_id=%s is still running; poll with job_query", j.ID)
+		pending.Text += fmt.Sprintf("\n[request ended] job_id=%s; use job_query to get the current status and any remaining output", j.ID)
 		return pending, nil
 	}
 }
@@ -715,133 +794,12 @@ func handleJobControl(ctx context.Context, s *server, args json.RawMessage) (too
 	}
 }
 
-func handleShellExec(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
-	var a struct {
-		Command   string `json:"command"`
-		Cwd       string `json:"cwd"`
-		Shell     string `json:"shell"`
-		TimeoutMS int    `json:"timeout_ms"`
+func jobStartError(err error) error {
+	var toolErr *toolError
+	if errors.As(err, &toolErr) {
+		return toolErr
 	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
-	}
-	if strings.TrimSpace(a.Shell) != "" {
-		return toolOutput{}, errf("invalid_args", "shell is configured server-side (-shell); the shell parameter is not accepted")
-	}
-	if strings.TrimSpace(a.Command) == "" {
-		return toolOutput{}, errf("invalid_args", "command is required")
-	}
-	if a.TimeoutMS <= 0 {
-		a.TimeoutMS = 15000
-	}
-	if a.TimeoutMS > 300000 {
-		a.TimeoutMS = 300000
-	}
-	if s.jobs == nil {
-		return toolOutput{}, errf("jobs_unavailable", "job manager is not initialized")
-	}
-	if err := s.checkCommandAllowedInCwd(a.Command, a.Cwd); err != nil {
-		return toolOutput{}, err
-	}
-	j, err := s.jobs.start(s, a.Command, a.Cwd, s.shell, shellJobLifetime, false)
-	if err != nil {
-		return toolOutput{}, errf("exec_failed", "%v", err)
-	}
-	// Wait for the command, but never kill it on timeout: the job keeps
-	// running and the caller switches to polling with the returned job_id.
-	timer := time.NewTimer(time.Duration(a.TimeoutMS) * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-j.done:
-		return jobResult(j, 8192), nil
-	case <-timer.C:
-		pending := jobResult(j, 4096)
-		pending.Text += fmt.Sprintf("\n[job still running] job_id=%s; poll with job_query (offset-based) or stop it with job_cancel", j.ID)
-		return pending, nil
-	case <-ctx.Done():
-		pending := jobResult(j, 4096)
-		pending.Text += fmt.Sprintf("\n[request ended] job_id=%s is still running; poll with job_query", j.ID)
-		return pending, nil
-	}
-}
-
-func handleJobStart(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
-	var a struct {
-		Command     string `json:"command"`
-		Cwd         string `json:"cwd"`
-		Shell       string `json:"shell"`
-		Profile     string `json:"profile"`
-		Prompt      string `json:"prompt"`
-		Model       string `json:"model"`
-		TimeoutMS   int    `json:"timeout_ms"`
-		Interactive bool   `json:"interactive"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
-	}
-	if strings.TrimSpace(a.Shell) != "" {
-		return toolOutput{}, errf("invalid_args", "shell is configured server-side (-shell); the shell parameter is not accepted")
-	}
-	if a.TimeoutMS <= 0 {
-		a.TimeoutMS = 1800000
-	}
-	if a.TimeoutMS > 3600000 {
-		a.TimeoutMS = 3600000
-	}
-
-	var j *job
-	var err error
-	profileName := strings.TrimSpace(a.Profile)
-	commandText := strings.TrimSpace(a.Command)
-	if profileName != "" {
-		// A profile bypasses the shell entirely: its argv is executed directly.
-		if commandText != "" {
-			return toolOutput{}, errf("invalid_args", "provide either profile or command, not both")
-		}
-		if strings.TrimSpace(a.Prompt) == "" {
-			return toolOutput{}, errf("invalid_args", "prompt is required when profile is set")
-		}
-		prof, ok := s.profileByName(profileName)
-		if !ok {
-			return toolOutput{}, errf("profile_not_found", "unknown profile %q; use list_models to see available profiles", profileName)
-		}
-		if !prof.isEnabled() {
-			return toolOutput{}, errf("profile_disabled", "profile %q is disabled in the console", profileName)
-		}
-		modelOverride := strings.TrimSpace(a.Model)
-		effModel := prof.Model
-		if modelOverride != "" {
-			effModel = modelOverride
-		}
-		argv, err := prof.BuildArgvWithModel(a.Prompt, modelOverride)
-		if err != nil {
-			return toolOutput{}, errf("invalid_profile", "profile %q: %v", profileName, err)
-		}
-		// Only the argv template is inspected, never the prompt: the prompt is
-		// natural language and routinely contains words like "rm" or "C:\path",
-		// which are not commands here. Execution is argv with no shell involved.
-		if err := s.checkCommandAllowedInCwd(strings.Join(prof.Command, " "), a.Cwd); err != nil {
-			return toolOutput{}, err
-		}
-		j, err = s.jobs.startArgv(s, argv, a.Cwd, time.Duration(a.TimeoutMS)*time.Millisecond, a.Interactive, profileName)
-		if err != nil {
-			return toolOutput{}, errf("exec_failed", "%v", err)
-		}
-		s.auditJobStart(profileName, effModel, j.ID)
-	} else {
-		if commandText == "" {
-			return toolOutput{}, errf("invalid_args", "command is required")
-		}
-		if err := s.checkCommandAllowedInCwd(commandText, a.Cwd); err != nil {
-			return toolOutput{}, err
-		}
-		j, err = s.jobs.start(s, commandText, a.Cwd, s.shell, time.Duration(a.TimeoutMS)*time.Millisecond, a.Interactive)
-		if err != nil {
-			return toolOutput{}, errf("exec_failed", "%v", err)
-		}
-	}
-	meta, _ := json.MarshalIndent(j.snapshot(), "", "  ")
-	return toolOutput{Text: "job started; poll with job_query\n" + string(meta)}, nil
+	return errf("exec_failed", "%v", err)
 }
 
 func handleJobSendInput(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
@@ -856,10 +814,11 @@ func handleJobSendInput(ctx context.Context, s *server, args json.RawMessage) (t
 	if err := json.Unmarshal(args, &a); err != nil {
 		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
 	}
-	j, ok := s.jobs.get(a.JobID)
-	if !ok {
-		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
+	j, release, err := s.acquireOwnedJob(ctx, a.JobID)
+	if err != nil {
+		return toolOutput{}, err
 	}
+	defer release()
 	text := a.Input
 	appendNewline := true
 	if a.AppendNewline != nil {
@@ -891,11 +850,12 @@ func handleJobCancel(ctx context.Context, s *server, args json.RawMessage) (tool
 	if err := json.Unmarshal(args, &a); err != nil {
 		return toolOutput{}, errf("invalid_args", "invalid arguments: %v", err)
 	}
-	j, ok := s.jobs.get(a.JobID)
-	if !ok {
-		return toolOutput{}, errf("job_not_found", "unknown job %q", a.JobID)
+	j, release, err := s.acquireOwnedJob(ctx, a.JobID)
+	if err != nil {
+		return toolOutput{}, err
 	}
-	previous, err := s.cancelJob(j)
+	defer release()
+	previous, err := s.cancelJobAs(ctx, j)
 	if err != nil {
 		return toolOutput{}, err
 	}
@@ -906,43 +866,54 @@ func handleJobCancel(ctx context.Context, s *server, args json.RawMessage) (tool
 	return toolOutput{Text: "cancel requested" + string(rune(10)) + string(meta)}, nil
 }
 
-// cancelJob stops one job. It returns the previous status when the job was not
-// running (nothing to do) and an empty status when the cancellation was sent.
-// Shared by the MCP tool and the local console.
+// cancelJob is the local operator entry point. The MCP handler must first
+// perform an ownership lookup and uses its own authenticated context.
 func (s *server) cancelJob(j *job) (string, error) {
+	return s.cancelJobAs(withRequestTrace(withClient(context.Background(), operatorClientID)), j)
+}
+
+func (s *server) requestJobCancel(ctx context.Context, j *job) (status string, first bool) {
 	j.mu.Lock()
-	status := j.Status
+	status = j.Status
+	first = status == "running" && !j.cancelRequested
+	if first {
+		j.cancelRequested = true
+	}
 	j.mu.Unlock()
+	if first {
+		s.auditRequest(ctx, auditRecord{Event: "job_cancel_requested", Workspace: j.Workspace,
+			JobID: j.ID, JobOwner: j.ownerID(), Status: status, OK: true})
+		// The exec context cancels the exact process we started. The waiter
+		// closes the Job Object for its descendants; no stale PID is reused.
+		j.cancel()
+	}
+	return status, first
+}
+
+func (s *server) cancelJobAs(ctx context.Context, j *job) (string, error) {
+	status, _ := s.requestJobCancel(ctx, j)
 	if status != "running" {
 		return status, nil
 	}
-	j.cancel()
-	killProcessTree(j)
 	select {
 	case <-j.done:
+	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
 	}
 	return "", nil
 }
 
-// cancelAllRunning stops every running job and reports how many were targeted.
-// Used by the console's emergency stop. Tunnel teardown is deliberately a
-// separate action: cutting the public endpoint would also lock the operator out.
+// cancelAllRunning reports how many additional jobs were asked to stop.
 func (s *server) cancelAllRunning() int {
 	if s.jobs == nil {
 		return 0
 	}
+	ctx := withRequestTrace(withClient(context.Background(), operatorClientID))
 	var targeted []*job
 	for _, j := range s.jobs.list() {
-		j.mu.Lock()
-		running := j.Status == "running"
-		j.mu.Unlock()
-		if !running {
-			continue
+		if _, first := s.requestJobCancel(ctx, j); first {
+			targeted = append(targeted, j)
 		}
-		j.cancel()
-		killProcessTree(j)
-		targeted = append(targeted, j)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for _, j := range targeted {
@@ -957,5 +928,3 @@ func (s *server) cancelAllRunning() int {
 	}
 	return len(targeted)
 }
-
-var _ = errors.Is
