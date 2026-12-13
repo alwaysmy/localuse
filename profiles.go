@@ -1,12 +1,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -159,7 +162,7 @@ func validateProfile(p *profile) error {
 		return fmt.Errorf("command must not be empty")
 	}
 	// Check for unknown placeholders in the command template.
-	allowed := map[string]bool{"{model}": true, "{prompt}": true}
+	allowed := map[string]bool{"{model}": true, "{prompt}": true, "{dsh_model_patch}": true}
 	for _, arg := range p.Command {
 		for _, ph := range extractPlaceholders(arg) {
 			if !allowed[ph] {
@@ -168,6 +171,22 @@ func validateProfile(p *profile) error {
 		}
 	}
 	return nil
+}
+
+// writeDSHModelPatch writes a deterministic cordis patch file in os.TempDir()
+// that overrides dsh's agent-default-model to the requested Magpie model ID.
+func writeDSHModelPatch(model string) (string, error) {
+	sum := sha256.Sum256([]byte(model))
+	name := "localuse-dsh-model-" + hex.EncodeToString(sum[:8]) + ".yml"
+	path := filepath.Join(os.TempDir(), name)
+	body := fmt.Sprintf("- id: agent-default-model\n  config:\n    provider: magpie\n    model: %s\n", strconv.Quote(model))
+	if existing, err := os.ReadFile(path); err == nil && string(existing) == body {
+		return path, nil
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		return "", fmt.Errorf("write dsh model patch: %w", err)
+	}
+	return path, nil
 }
 
 // extractPlaceholders finds all {xxx} tokens in s.
@@ -207,8 +226,19 @@ func (p *profile) BuildArgvWithModel(prompt, modelOverride string) ([]string, er
 	}
 	argv := make([]string, 0, len(p.Command)+1)
 	hasPrompt := false
+	var dshPatchPath string
 	for _, arg := range p.Command {
 		sub := strings.ReplaceAll(arg, "{model}", effModel)
+		if strings.Contains(sub, "{dsh_model_patch}") {
+			if dshPatchPath == "" {
+				var err error
+				dshPatchPath, err = writeDSHModelPatch(effModel)
+				if err != nil {
+					return nil, err
+				}
+			}
+			sub = strings.ReplaceAll(sub, "{dsh_model_patch}", dshPatchPath)
+		}
 		if strings.Contains(sub, "{prompt}") {
 			sub = strings.ReplaceAll(sub, "{prompt}", prompt)
 			hasPrompt = true

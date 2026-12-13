@@ -33,6 +33,22 @@
       "command": ["codex", "exec", "--ephemeral", "--full-auto", "-m", "{model}", "-c", "model_reasoning_effort=high", "{prompt}"]
     },
     {
+      "name": "dsh-qwen-a3b",
+      "backend": "dsh",
+      "model": "office/group/qwen4-35b-a3b",
+      "description": "Qwen4-35B-A3B routing group via DeepSeek Harness (dsh headless + magpie). Clean stdout, non-interactive coding agent.",
+      "tags": ["cheap", "fast", "coding", "dsh"],
+      "command": ["dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--approval-policy", "never", "{prompt}"]
+    },
+    {
+      "name": "dsh-deepseek-flash",
+      "backend": "dsh",
+      "model": "office/auto/deepseek-v4.1-flash",
+      "description": "DeepSeek V4.1 Flash 1M aggregate via DeepSeek Harness (dsh headless + magpie). Clean stdout, 1M context.",
+      "tags": ["cheap", "long-context", "coding", "dsh"],
+      "command": ["dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--approval-policy", "never", "{prompt}"]
+    },
+    {
       "name": "pi-qwen-a3b",
       "backend": "pi",
       "model": "office/group/qwen4-35b-a3b",

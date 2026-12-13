@@ -146,3 +146,27 @@ func TestUIDarkModeParityAndThemeButtonPlacement(t *testing.T) {
 		t.Errorf("expected id=\"btn-theme\" inside .topbar-actions")
 	}
 }
+
+func TestDSHModelPatchPlaceholder(t *testing.T) {
+	p := profile{
+		Name:    "dsh-qwen-a3b",
+		Backend: "dsh",
+		Model:   "office/group/qwen4-35b-a3b",
+		Command: []string{"dsh", "--profile", "headless", "--patch", "{dsh_model_patch}", "--approval-policy", "never", "{prompt}"},
+	}
+	if err := validateProfile(&p); err != nil {
+		t.Fatalf("validateProfile: %v", err)
+	}
+	argv, err := p.BuildArgvWithModel("hello", "office/auto/deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatalf("BuildArgvWithModel: %v", err)
+	}
+	patchPath := argv[4]
+	raw, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatalf("read generated patch %q: %v", patchPath, err)
+	}
+	if !strings.Contains(string(raw), `model: "office/auto/deepseek-v4.1-flash"`) {
+		t.Fatalf("unexpected patch content: %s", string(raw))
+	}
+}
