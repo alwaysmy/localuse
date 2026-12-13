@@ -23,7 +23,7 @@ $exe = Join-Path $projectDir "localuse.exe"
 if (-not (Test-Path $exe)) {
     Write-Host "building..."
     Push-Location $projectDir
-    try { go build -o $exe . } finally { Pop-Location }
+    try { go build -ldflags "-H=windowsgui" -o $exe . } finally { Pop-Location }
     if (-not (Test-Path $exe)) { throw "build failed" }
 }
 

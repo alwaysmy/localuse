@@ -7,8 +7,8 @@
   a child process cannot directly stop and restart localuse.exe. Instead, schedule this script via a
   one-shot interactive Windows Scheduled Task so it runs outside the Job Object:
 
-    # 1. Build the replacement binary next to localuse.exe
-    go build -o D:\AI\Gemini_plusplus_mcp\localuse-next.exe .
+    # 1. Build the replacement binary next to localuse.exe (GUI subsystem: no console window)
+    go build -ldflags "-H=windowsgui" -o D:\AI\Gemini_plusplus_mcp\localuse-next.exe .
 
     # 2. Register and trigger the one-shot interactive scheduled task
     schtasks /CREATE /TN Web2LocalHotSwap /SC ONCE /ST 23:59 /IT /F /TR "pwsh -NoProfile -ExecutionPolicy Bypass -File D:\AI\Gemini_plusplus_mcp\scripts\hot_swap.ps1"
@@ -73,11 +73,11 @@ if (-not $NoTray) {
 
 try {
     Move-Item -Force -LiteralPath $nextExe -Destination $currentExe
-    Start-Process -FilePath $currentExe -WorkingDirectory $Root -ArgumentList $launchArgs
+    Start-Process -FilePath $currentExe -WorkingDirectory $Root -ArgumentList $launchArgs -WindowStyle Hidden
 } catch {
     if ($backedUp -and (Test-Path -LiteralPath $backupExe)) {
         Copy-Item -Force -LiteralPath $backupExe -Destination $currentExe -ErrorAction SilentlyContinue
-        Start-Process -FilePath $currentExe -WorkingDirectory $Root -ArgumentList $launchArgs -ErrorAction SilentlyContinue
+        Start-Process -FilePath $currentExe -WorkingDirectory $Root -ArgumentList $launchArgs -WindowStyle Hidden -ErrorAction SilentlyContinue
     }
     throw
 } finally {

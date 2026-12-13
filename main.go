@@ -41,6 +41,7 @@ type config struct {
 	listen         string
 	keyFile        string
 	auditPath      string
+	logFile        string
 	maxBody        int64
 	maxJobs        int
 	tunnelKind     string
@@ -62,6 +63,7 @@ type server struct {
 	key           string
 	keyPath       string
 	auditPath     string
+	logPath       string
 	maxBody       int64
 	audit         *auditLog
 	jobs          *jobManager
@@ -92,6 +94,7 @@ func main() {
 	flag.StringVar(&cfg.listen, "listen", "127.0.0.1:8787", "listen address")
 	flag.StringVar(&cfg.keyFile, "key-file", filepath.Join(".runtime", "secret.key"), "path to the bearer key file (created if missing)")
 	flag.StringVar(&cfg.auditPath, "audit", filepath.Join(".runtime", "audit.jsonl"), "path to the JSONL audit log")
+	flag.StringVar(&cfg.logFile, "log", filepath.Join(".runtime", "localuse.log"), "path to the runtime log file (empty disables file logging)")
 	flag.Int64Var(&maxBodyMB, "max-body-mb", 16, "maximum request body size in MiB")
 	flag.IntVar(&cfg.maxJobs, "max-jobs", 4, "maximum number of concurrently running jobs")
 	flag.Var(&denyPatterns, "deny", "extra regex; matching commands are refused (repeatable)")
@@ -107,6 +110,17 @@ func main() {
 	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
 	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit)")
 	flag.Parse()
+
+	if cfg.logFile != "" {
+		if abs, absErr := filepath.Abs(cfg.logFile); absErr == nil {
+			cfg.logFile = resolveExisting(abs)
+		}
+		if closeLog, err := setupLogging(cfg.logFile); err != nil {
+			log.Printf("[%s] warning: could not open log file %q: %v", serverName, cfg.logFile, err)
+		} else {
+			defer closeLog()
+		}
+	}
 
 	if maxBodyMB < 1 {
 		maxBodyMB = 1
@@ -197,6 +211,7 @@ func main() {
 		key:        key,
 		keyPath:    cfg.keyFile,
 		auditPath:  cfg.auditPath,
+		logPath:    cfg.logFile,
 		maxBody:    cfg.maxBody,
 		audit:      audit,
 		jobs:       jobs,
@@ -249,18 +264,48 @@ func main() {
 		go runTray(s, consoleURL)
 	}
 
-	fmt.Fprintf(os.Stderr, "[%s] version=%s roots=%v\n", serverName, serverVersion, cfg.roots)
-	fmt.Fprintf(os.Stderr, "[%s] mcp endpoint: http://%s/mcp/<key>\n", serverName, cfg.listen)
-	fmt.Fprintf(os.Stderr, "[%s] health:       http://%s/health (loopback only)\n", serverName, cfg.listen)
-	fmt.Fprintf(os.Stderr, "[%s] console:      %s (loopback only)\n", serverName, consoleURL)
+	log.Printf("[%s] version=%s roots=%v", serverName, serverVersion, cfg.roots)
+	log.Printf("[%s] mcp endpoint: http://%s/mcp/<key>", serverName, cfg.listen)
+	log.Printf("[%s] health:       http://%s/health (loopback only)", serverName, cfg.listen)
+	log.Printf("[%s] console:      %s (loopback only)", serverName, consoleURL)
 	if cfg.tray {
-		fmt.Fprintf(os.Stderr, "[%s] tray:         enabled\n", serverName)
+		log.Printf("[%s] tray:         enabled", serverName)
 	}
-	fmt.Fprintf(os.Stderr, "[%s] key file:     %s\n", serverName, cfg.keyFile)
+	log.Printf("[%s] key file:     %s", serverName, cfg.keyFile)
+	if cfg.logFile != "" {
+		log.Printf("[%s] log file:     %s", serverName, cfg.logFile)
+	}
 
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("listen: %v", err)
 	}
+}
+
+// safeLogWriter writes to the log file and best-effort mirrors to os.Stderr.
+// When built with -ldflags "-H=windowsgui" (no attached console), writes to
+// os.Stderr may fail; ignoring stderr errors keeps file logging reliable.
+type safeLogWriter struct {
+	file *os.File
+}
+
+func (w *safeLogWriter) Write(p []byte) (int, error) {
+	if os.Stderr != nil {
+		_, _ = os.Stderr.Write(p)
+	}
+	return w.file.Write(p)
+}
+
+func setupLogging(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.SetOutput(&safeLogWriter{file: f})
+	return func() { _ = f.Close() }, nil
 }
 
 func (s *server) routes() http.Handler {
@@ -308,6 +353,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"redact_output":  s.settings == nil || s.settings.redactEnabled(),
 		"tools":          len(s.tools),
 		"shell":          s.shell,
+		"log_file":       s.logPath,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
