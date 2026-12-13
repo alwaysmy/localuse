@@ -90,10 +90,12 @@ go build -ldflags "-H=windowsgui" -o localuse.exe .
 A GUI-subsystem binary has no console to inherit, so every helper it spawns
 (`pwsh`, `git`, `tailscale`, `clip`, `taskkill`) must pass `CREATE_NO_WINDOW` or
 Windows allocates a fresh console for it — a black window that flashes and takes
-focus from whatever you are typing in. `sysProcAttr()` covers job processes;
-`hiddenCmd()` covers the synchronous helpers. A plain `go build` (console
-subsystem) still works and is what the unit tests use, but it opens a terminal
-you have to leave running.
+focus from whatever you are typing in. This is not cosmetic: the console used to
+poll `tailscale funnel status` every five seconds and the repeated flashes froze
+the desktop. `hiddenCmd()` is now the only way the codebase starts a process;
+`TestSubprocessesUseHiddenCmd` fails the build if a bare `exec.Command` comes
+back. A plain `go build` (console subsystem) still works and is what the unit
+tests use, but it opens a terminal you have to leave running.
 
 Defaults: listen `127.0.0.1:8787`, key `.runtime\secret.key`, audit
 `.runtime\audit.jsonl`, job output `.runtime\jobs\`, runtime log

@@ -33,6 +33,8 @@
 11. **删除 hook**：`rm/del/Remove-Item/git clean -fdx` 等命令执行前检查所有路径参数；出工作区、工作区根、控制文件（`.runtime`/`.mcp-trash`/`.git`）、shell 变量路径一律拒；工作区内允许。
 12. **默认不审批**：不实现本地 Allow/Deny 层。确认弹窗交给客户端自身（Gemini 依据 annotation 弹卡）。
 13. **改名 localuse**：客户端无关，不再是 gemini 专用。
+14. **GUI 子系统 + 所有子进程 `CREATE_NO_WINDOW`**：用 `-H=windowsgui` 构建后 server 本身没有控制台；任何裸 `exec.Command` 都会让 Windows 给子进程新建控制台窗口，造成黑窗闪烁并抢焦点。UI 每 5s 轮询 `/ui/api/state`、每次都会 spawn `tailscale funnel status` 时，这种闪烁重复到把桌面卡住。现在 `hiddenCmd()` 是唯一进程入口，tunnel status 另有 15s 缓存并在开关时失效，`TestSubprocessesUseHiddenCmd` 阻止裸 `exec.Command` 回归。
+15. **`shell_exec` 里的窗口行为由模型负责**：server 只保证自己启动的第一层进程（job shell / helper）无窗口。模型命令自己再启动 GUI 或交互程序（`start`、不隐藏的 `Start-Process`、`notepad`）不归 server 管，也不加命令级拦截。
 
 ### 不采纳（附理由）
 

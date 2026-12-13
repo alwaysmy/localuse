@@ -201,10 +201,12 @@ func (m *jobManager) startCmd(s *server, path string, args []string, command, sh
 	m.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	cmd := exec.CommandContext(ctx, path, args...)
+	// hiddenCmd applies sysProcAttr(), so every job also gets CREATE_NO_WINDOW:
+	// a GUI-subsystem server has no console to inherit, and a child without the
+	// flag would allocate a visible one.
+	cmd := hiddenCmd(ctx, path, args...)
 	cmd.Dir = absCwd
 	cmd.Env = filteredEnv()
-	cmd.SysProcAttr = sysProcAttr()
 
 	outPath := filepath.Join(m.dir, id+".out")
 	errPath := filepath.Join(m.dir, id+".err")
