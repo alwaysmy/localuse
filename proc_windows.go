@@ -3,7 +3,6 @@
 package main
 
 import (
-	"os/exec"
 	"strconv"
 	"sync"
 	"syscall"
@@ -73,7 +72,7 @@ func killProcessTree(j *job) {
 	if j.pid <= 0 {
 		return
 	}
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(j.pid)).Run()
+	_ = hiddenCmd(nil, "taskkill", "/T", "/F", "/PID", strconv.Itoa(j.pid)).Run()
 }
 
 func closeJobObject(j *job) {

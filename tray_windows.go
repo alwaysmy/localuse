@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -372,7 +371,7 @@ func showTrayMenu(hwnd uintptr) {
 // being copied is an ASCII MCP URL, so the console code page does not matter,
 // and this avoids an unsafe uintptr-to-pointer conversion for GlobalLock.
 func clipboardWrite(text string) error {
-	cmd := exec.Command("clip")
+	cmd := hiddenCmd(nil, "clip")
 	cmd.Stdin = strings.NewReader(text)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("clip.exe: %w", err)
@@ -418,8 +417,9 @@ func openConsole() {
 	if app != nil && app.url != "" {
 		url = app.url
 	}
-	// rundll32 avoids flashing a console window, which `cmd /c start` would.
-	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	// rundll32 avoids flashing a console window, which `cmd /c start` would;
+	// hiddenCmd is belt and braces if rundll32 ever needs a console.
+	_ = hiddenCmd(nil, "rundll32", "url.dll,FileProtocolHandler", url).Start()
 }
 
 // endpointURL is the address a client should be registered with: the public one

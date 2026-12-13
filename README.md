@@ -72,8 +72,10 @@ Writes and commands carry `destructiveHint` / `openWorldHint`.
 
 ## Build and run
 
+Build with the GUI subsystem so the server never owns a console window:
+
 ```powershell
-go build -o localuse.exe .
+go build -ldflags "-H=windowsgui" -o localuse.exe .
 
 # expose one project directory
 .\localuse.exe --root "D:\path\to\project"
@@ -85,8 +87,17 @@ go build -o localuse.exe .
 .\localuse.exe --root "D:\proj" --shell bash
 ```
 
+A GUI-subsystem binary has no console to inherit, so every helper it spawns
+(`pwsh`, `git`, `tailscale`, `clip`, `taskkill`) must pass `CREATE_NO_WINDOW` or
+Windows allocates a fresh console for it — a black window that flashes and takes
+focus from whatever you are typing in. `sysProcAttr()` covers job processes;
+`hiddenCmd()` covers the synchronous helpers. A plain `go build` (console
+subsystem) still works and is what the unit tests use, but it opens a terminal
+you have to leave running.
+
 Defaults: listen `127.0.0.1:8787`, key `.runtime\secret.key`, audit
-`.runtime\audit.jsonl`, job output `.runtime\jobs\`.
+`.runtime\audit.jsonl`, job output `.runtime\jobs\`, runtime log
+`.runtime\localuse.log`.
 
 The MCP endpoint is `http://127.0.0.1:8787/mcp/<key>`. The operator console is
 `http://127.0.0.1:8787/ui` (loopback only, never reachable through the tunnel).

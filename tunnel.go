@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -61,7 +62,9 @@ func (t *tailscaleFunnel) run(ctx context.Context, args ...string) (string, erro
 	}
 	c, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(c, bin, args...)
+	// hiddenCmd: the server is a GUI-subsystem binary, so a plain exec makes
+	// tailscale.exe allocate a console window that flashes and steals focus.
+	cmd := hiddenCmd(c, bin, args...)
 	cmd.Env = nil // inherit
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -126,32 +129,72 @@ func firstURL(s string) string {
 type tunnelManager struct {
 	provider tunnelProvider
 	port     int
+
+	// Status spawns the provider CLI. The console polls /ui/api/state every 5s,
+	// and the tray asks again on every menu action, so without a cache the
+	// machine runs `tailscale funnel status` several times a minute — each one
+	// a process spawn, and before hiddenCmd each one a flashing console window.
+	mu       sync.Mutex
+	cached   *tunnelStatus
+	cachedAt time.Time
 }
+
+// tunnelStatusTTL is how long a status answer is reused. Enabling or disabling
+// invalidates it immediately, so the only staleness is a change made by hand
+// outside this server (a tailscale CLI call in a terminal).
+const tunnelStatusTTL = 15 * time.Second
+
+// tunnelStatusTimeout bounds the status probe. It is a local CLI call that
+// normally answers in well under a second; a wedged tailscaled must not turn
+// the console refresh into a multi-second stall for every open tab.
+const tunnelStatusTimeout = 8 * time.Second
 
 func newTunnelManager(provider tunnelProvider, port int) *tunnelManager {
 	return &tunnelManager{provider: provider, port: port}
 }
 
 func (m *tunnelManager) Status() tunnelStatus {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The lock is held across the probe on purpose: concurrent callers then wait
+	// for the single in-flight call and read the fresh cache instead of each
+	// spawning a process of their own.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cached != nil && time.Since(m.cachedAt) < tunnelStatusTTL {
+		return *m.cached
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), tunnelStatusTimeout)
 	defer cancel()
 	st, err := m.provider.Status(ctx)
 	if err != nil {
 		st.Detail = strings.TrimSpace(st.Detail + " " + err.Error())
 	}
+	m.cached = &st
+	m.cachedAt = time.Now()
 	return st
+}
+
+func (m *tunnelManager) invalidateStatus() {
+	m.mu.Lock()
+	m.cached = nil
+	m.mu.Unlock()
 }
 
 func (m *tunnelManager) Enable() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return m.provider.Enable(ctx, m.port)
+	m.invalidateStatus()
+	err := m.provider.Enable(ctx, m.port)
+	m.invalidateStatus()
+	return err
 }
 
 func (m *tunnelManager) Disable() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return m.provider.Disable(ctx)
+	m.invalidateStatus()
+	err := m.provider.Disable(ctx)
+	m.invalidateStatus()
+	return err
 }
 
 // NewTunnelProvider builds the configured provider. Only tailscale is

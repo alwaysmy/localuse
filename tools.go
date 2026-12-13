@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -449,7 +448,10 @@ func prefixLines(s, prefix string) string {
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	c, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(c, "git", args...)
+	// hiddenCmd keeps git from allocating its own console window: the server is
+	// a GUI-subsystem binary, so a plain exec here makes a black window flash and
+	// steal focus from the user on every workspace_info/git_diff call.
+	cmd := hiddenCmd(c, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
 		"GIT_PAGER=cat", "GIT_CONFIG_NOSYSTEM=1")
