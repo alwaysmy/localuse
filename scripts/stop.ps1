@@ -14,7 +14,7 @@ param(
 
 $ErrorActionPreference = "Continue"
 
-$proc = Get-Process -Name "web2local-mcp" -ErrorAction SilentlyContinue
+$proc = Get-Process -Name "localuse" -ErrorAction SilentlyContinue
 if ($proc) {
     $proc | Stop-Process -Force
     Write-Host "stopped server (PID $($proc.Id -join ', '))"

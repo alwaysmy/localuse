@@ -156,7 +156,7 @@ func runTray(s *server, consoleURL string) {
 	defer runtime.UnlockOSThread()
 
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
-	className, _ := syscall.UTF16PtrFromString("web2localMCPTray")
+	className, _ := syscall.UTF16PtrFromString("localuseTray")
 	windowName, _ := syscall.UTF16PtrFromString(serverName)
 
 	wc := wndClassEx{

@@ -1,4 +1,4 @@
-# web2local-mcp — 计划与状态
+# localuse — 计划与状态
 
 ## 目标
 
@@ -32,7 +32,7 @@
 10. **Shell 配置化**：`-shell pwsh|bash` 启动参数，工具描述按配置的 shell 生成，模型只看到适用的语法。cmd 已移除（中文 Windows 上 mojibake 无法可靠解决）。
 11. **删除 hook**：`rm/del/Remove-Item/git clean -fdx` 等命令执行前检查所有路径参数；出工作区、工作区根、控制文件（`.runtime`/`.mcp-trash`/`.git`）、shell 变量路径一律拒；工作区内允许。
 12. **默认不审批**：不实现本地 Allow/Deny 层。确认弹窗交给客户端自身（Gemini 依据 annotation 弹卡）。
-13. **改名 web2local-mcp**：客户端无关，不再是 gemini 专用。
+13. **改名 localuse**：客户端无关，不再是 gemini 专用。
 
 ### 不采纳（附理由）
 

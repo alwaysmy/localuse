@@ -18,7 +18,7 @@ $ErrorActionPreference = "Stop"
 $projectDir = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $projectDir "workbench-mcp.exe"
 if (-not (Test-Path $exe)) {
-    $exe = Join-Path $projectDir "web2local-mcp.exe"
+    $exe = Join-Path $projectDir "localuse.exe"
 }
 if (-not (Test-Path $exe)) {
     Write-Host "building..."
@@ -299,8 +299,8 @@ try {
         $ff = $tools | Where-Object { $_.name -eq "find_files" }
         if (-not $ff) { throw "find_files not exposed (is Everything running on 23333?)" }
         Assert ($ff.annotations.readOnlyHint -eq $true) "find_files is not read-only"
-        $t = Call "find_files" @{ query = "filename:web2local*"; max_results = 3 } 41
-        Assert ($t -match "web2local") "no result for a file that certainly exists: $t"
+        $t = Call "find_files" @{ query = "filename:localuse*"; max_results = 3 } 41
+        Assert ($t -match "localuse") "no result for a file that certainly exists: $t"
     }
     Check "find_files reports an unreachable Everything server" {
         # Point a second instance at a dead port and confirm it fails fast.

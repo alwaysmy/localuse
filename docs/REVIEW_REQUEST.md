@@ -1,6 +1,6 @@
-# Review request: web2local-mcp
+# Review request: localuse
 
-Public repo: https://github.com/alwaysmy/web2local-mcp
+Public repo: https://github.com/alwaysmy/localuse
 
 A local MCP server (Go, single binary) that lets any MCP-capable AI client (Gemini web
 custom apps first) read/edit files, run shell commands and start/kill background jobs on

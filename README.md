@@ -1,4 +1,4 @@
-# web2local-mcp
+# localuse
 
 A local MCP server that gives **any MCP-capable AI client** read / edit / shell / job
 access to this Windows machine. One Go binary, no Python or Node runtime.
@@ -74,16 +74,16 @@ Writes and commands carry `destructiveHint` / `openWorldHint`.
 ## Build and run
 
 ```powershell
-go build -o web2local-mcp.exe .
+go build -o localuse.exe .
 
 # expose one project directory
-.\web2local-mcp.exe --root "D:\path\to\project"
+.\localuse.exe --root "D:\path\to\project"
 
 # several roots
-.\web2local-mcp.exe --root "D:\proj-a" --root "D:\proj-b"
+.\localuse.exe --root "D:\proj-a" --root "D:\proj-b"
 
 # Git Bash instead of PowerShell
-.\web2local-mcp.exe --root "D:\proj" --shell bash
+.\localuse.exe --root "D:\proj" --shell bash
 ```
 
 Defaults: listen `127.0.0.1:8787`, key `.runtime\secret.key`, audit
@@ -118,7 +118,7 @@ resolve against it; absolute paths must still land inside one of them.
 
 ```json
 [
-  { "name": "web2local", "path": "D:\AI\Gemini_plusplus_mcp" },
+  { "name": "localuse", "path": "D:\AI\Gemini_plusplus_mcp" },
   { "name": "usb3", "path": "D:\MyProjects\USB3_FPGA_MGT" }
 ]
 ```

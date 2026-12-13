@@ -1,4 +1,4 @@
-module web2local-mcp
+module localuse
 
 go 1.26.0
 

@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	serverName        = "web2local-mcp"
+	serverName        = "localuse"
 	serverVersion     = "0.1.0"
 	maxMCPBodyDefault = 16 << 20
 	latestProtocol    = "2025-11-25"

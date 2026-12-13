@@ -1,6 +1,6 @@
 #Requires -Version 7
 <#
-Start web2local-mcp, publish it with Tailscale Funnel, and print the MCP URL.
+Start localuse, publish it with Tailscale Funnel, and print the MCP URL.
 
 Usage:
   .\scripts\start.ps1 -Root "D:\path\to\project"
@@ -18,7 +18,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $projectDir = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $projectDir "web2local-mcp.exe"
+$exe = Join-Path $projectDir "localuse.exe"
 
 if (-not (Test-Path $exe)) {
     Write-Host "building..."
@@ -33,7 +33,7 @@ foreach ($r in $Root) {
     $rootArgs += @("--root", $resolved)
 }
 
-$existing = Get-Process -Name "web2local-mcp" -ErrorAction SilentlyContinue
+$existing = Get-Process -Name "localuse" -ErrorAction SilentlyContinue
 if ($existing) {
     Write-Host "stopping previous instance (PID $($existing.Id -join ', '))"
     $existing | Stop-Process -Force

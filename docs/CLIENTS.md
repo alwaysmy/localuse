@@ -26,5 +26,5 @@ any MCP client that can reach an HTTP endpoint can use it.
 
 ## Naming
 
-Because the client is not Gemini-specific, the project is named **web2local-mcp**
+Because the client is not Gemini-specific, the project is named **localuse**
 (neutral), not `gemini-*`. Gemini is the first target, not the definition.

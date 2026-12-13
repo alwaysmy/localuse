@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-  Hot-swap web2local-mcp.exe without disconnecting an active MCP session triggered from inside web2local-mcp.
+  Hot-swap localuse.exe without disconnecting an active MCP session triggered from inside localuse.
 
 .DESCRIPTION
-  Because web2local-mcp runs child jobs inside a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-  a child process cannot directly stop and restart web2local-mcp.exe. Instead, schedule this script via a
+  Because localuse runs child jobs inside a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+  a child process cannot directly stop and restart localuse.exe. Instead, schedule this script via a
   one-shot interactive Windows Scheduled Task so it runs outside the Job Object:
 
-    # 1. Build the replacement binary next to web2local-mcp.exe
-    go build -o D:\AI\Gemini_plusplus_mcp\web2local-mcp-next.exe .
+    # 1. Build the replacement binary next to localuse.exe
+    go build -o D:\AI\Gemini_plusplus_mcp\localuse-next.exe .
 
     # 2. Register and trigger the one-shot interactive scheduled task
     schtasks /CREATE /TN Web2LocalHotSwap /SC ONCE /ST 23:59 /IT /F /TR "pwsh -NoProfile -ExecutionPolicy Bypass -File D:\AI\Gemini_plusplus_mcp\scripts\hot_swap.ps1"
@@ -17,8 +17,8 @@
 [CmdletBinding()]
 param(
     [string]$Root = 'D:\AI\Gemini_plusplus_mcp',
-    [string]$BinaryName = 'web2local-mcp.exe',
-    [string]$NextBinaryName = 'web2local-mcp-next.exe',
+    [string]$BinaryName = 'localuse.exe',
+    [string]$NextBinaryName = 'localuse-next.exe',
     [string]$Listen = '127.0.0.1:8787',
     [string]$TaskName = 'Web2LocalHotSwap',
     [int]$WaitSeconds = 2,
