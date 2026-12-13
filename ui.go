@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -31,27 +32,52 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/jobs/cancel-all", u.handleJobCancelAll)
 	mux.HandleFunc("/ui/api/workspaces/add", u.handleWorkspaceAdd)
 	mux.HandleFunc("/ui/api/workspaces/remove", u.handleWorkspaceRemove)
+	mux.HandleFunc("/ui/api/pick-folder", u.handlePickFolder)
+	mux.HandleFunc("/ui/api/magpie/models", u.handleMagpieModels)
+	mux.HandleFunc("/ui/api/profiles/save", u.handleProfileSave)
+	mux.HandleFunc("/ui/api/profiles/delete", u.handleProfileDelete)
 	mux.HandleFunc("/ui/api/settings", u.handleSettings)
 	mux.HandleFunc("/ui/api/endpoint", u.handleEndpoint)
 	mux.HandleFunc("/ui/api/key/rotate", u.handleRotateKey)
 }
 
+type uiProfile struct {
+	Name        string   `json:"name"`
+	Backend     string   `json:"backend"`
+	Model       string   `json:"model"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	Command     []string `json:"command"`
+	Enabled     bool     `json:"enabled"`
+	Available   bool     `json:"available"`
+}
+
+type uiMagpieSummary struct {
+	URL       string `json:"url"`
+	Connected bool   `json:"connected"`
+	Total     int    `json:"total"`
+	Error     string `json:"error,omitempty"`
+}
+
 type uiState struct {
-	Name          string           `json:"name"`
-	Version       string           `json:"version"`
-	Uptime        string           `json:"uptime"`
-	Roots         []string         `json:"roots"`
-	Workspaces    []workspaceEntry `json:"workspaces"`
-	Shell         string           `json:"shell"`
-	Tools         []uiTool         `json:"tools"`
-	KeyMasked     string           `json:"key_masked"`
-	Tunnel        *tunnelStatus    `json:"tunnel,omitempty"`
-	Jobs          []jobSummary     `json:"jobs"`
-	Profiles      []string         `json:"profiles"`
-	Settings      map[string]bool  `json:"settings"`
-	PromptPresets []uiPromptPreset `json:"prompt_presets"`
-	CustomPrompt  string           `json:"custom_prompt"`
-	CardTools     []string         `json:"card_tools"`
+	Name           string           `json:"name"`
+	Version        string           `json:"version"`
+	Uptime         string           `json:"uptime"`
+	ListenAddr     string           `json:"listen_addr"`
+	Roots          []string         `json:"roots"`
+	Workspaces     []workspaceEntry `json:"workspaces"`
+	Shell          string           `json:"shell"`
+	Tools          []uiTool         `json:"tools"`
+	KeyMasked      string           `json:"key_masked"`
+	Tunnel         *tunnelStatus    `json:"tunnel,omitempty"`
+	Jobs           []jobSummary     `json:"jobs"`
+	Profiles       []string         `json:"profiles"`
+	ProfileDetails []uiProfile      `json:"profile_details"`
+	Magpie         *uiMagpieSummary `json:"magpie,omitempty"`
+	Settings       map[string]bool  `json:"settings"`
+	PromptPresets  []uiPromptPreset `json:"prompt_presets"`
+	CustomPrompt   string           `json:"custom_prompt"`
+	CardTools      []string         `json:"card_tools"`
 }
 
 type uiTool struct {
@@ -77,6 +103,7 @@ func (u *localUI) state() uiState {
 		Name:       serverName,
 		Version:    serverVersion,
 		Uptime:     time.Since(s.started).Round(time.Second).String(),
+		ListenAddr: u.listenAddr,
 		Roots:      s.currentRoots(),
 		Workspaces: s.workspaces.list(),
 		Settings: map[string]bool{
@@ -107,6 +134,25 @@ func (u *localUI) state() uiState {
 	st.Jobs = u.jobSummaries()
 	for _, p := range s.profileList() {
 		st.Profiles = append(st.Profiles, p.Name)
+		st.ProfileDetails = append(st.ProfileDetails, uiProfile{
+			Name:        p.Name,
+			Backend:     p.Backend,
+			Model:       p.Model,
+			Description: p.Description,
+			Tags:        p.Tags,
+			Command:     p.Command,
+			Enabled:     p.isEnabled(),
+			Available:   backendAvailable(p),
+		})
+	}
+	if s.magpie != nil {
+		cat := s.magpie.Models(context.Background(), false)
+		st.Magpie = &uiMagpieSummary{
+			URL:       cat.URL,
+			Connected: cat.Connected,
+			Total:     cat.Total,
+			Error:     cat.Error,
+		}
 	}
 	return st
 }
@@ -448,3 +494,129 @@ func (u *localUI) keyHint() string {
 }
 
 var _ = os.Getenv
+
+func (u *localUI) handlePickFolder(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		InitialDir string `json:"initial_dir"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	dir, err := pickFolderDialog(r.Context(), req.InitialDir)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if dir == "" {
+		writeJSON(w, map[string]any{"ok": true, "cancelled": true})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "path": dir})
+}
+
+func (u *localUI) handleMagpieModels(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if u.server.magpie == nil {
+		writeJSON(w, magpieCatalog{Connected: false, Error: "magpie integration disabled"})
+		return
+	}
+	refresh := r.URL.Query().Get("refresh") == "1"
+	cat := u.server.magpie.Models(r.Context(), refresh)
+	writeJSON(w, cat)
+}
+
+func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if u.server.profiles == nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "profile store unavailable"})
+		return
+	}
+	var req struct {
+		Name        string   `json:"name"`
+		Backend     string   `json:"backend"`
+		Model       string   `json:"model"`
+		Description string   `json:"description"`
+		Tags        []string `json:"tags"`
+		Command     []string `json:"command"`
+		Enabled     *bool    `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	// Preserve existing command/tags/description when only toggling enabled or changing default model.
+	if existing, ok := u.server.profileByName(strings.TrimSpace(req.Name)); ok {
+		if strings.TrimSpace(req.Backend) == "" {
+			req.Backend = existing.Backend
+		}
+		if len(req.Command) == 0 {
+			req.Command = existing.Command
+		}
+		if req.Tags == nil {
+			req.Tags = existing.Tags
+		}
+		if req.Description == "" && req.Model == existing.Model {
+			req.Description = existing.Description
+		}
+		if req.Model == "" {
+			req.Model = existing.Model
+		}
+		if req.Enabled == nil {
+			en := existing.isEnabled()
+			req.Enabled = &en
+		}
+	}
+	p := profile{
+		Name:        req.Name,
+		Backend:     req.Backend,
+		Model:       req.Model,
+		Description: req.Description,
+		Tags:        req.Tags,
+		Command:     req.Command,
+		Enabled:     req.Enabled,
+	}
+	if err := u.server.profiles.upsert(p); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
+}
+
+func (u *localUI) handleProfileDelete(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if u.server.profiles == nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "profile store unavailable"})
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if err := u.server.profiles.remove(req.Name); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
+}

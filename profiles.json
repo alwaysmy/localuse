@@ -17,6 +17,14 @@
       "command": ["omp", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
     },
     {
+      "name": "codex-astra-6.3-low",
+      "backend": "codex",
+      "model": "gpt-6.3-astra",
+      "description": "GPT-6.3 Astra (low reasoning) via OpenAI Codex CLI + magpie. Clean stdout, --ephemeral --full-auto non-interactive coding agent.",
+      "tags": ["coding", "codex", "astra"],
+      "command": ["codex", "exec", "--ephemeral", "--full-auto", "-m", "{model}", "-c", "model_reasoning_effort=low", "{prompt}"]
+    },
+    {
       "name": "pi-qwen-a3b",
       "backend": "pi",
       "model": "office/group/qwen4-35b-a3b",

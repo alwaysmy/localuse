@@ -549,6 +549,7 @@ func handleJobStart(ctx context.Context, s *server, args json.RawMessage) (toolO
 		Shell       string `json:"shell"`
 		Profile     string `json:"profile"`
 		Prompt      string `json:"prompt"`
+		Model       string `json:"model"`
 		TimeoutMS   int    `json:"timeout_ms"`
 		Interactive bool   `json:"interactive"`
 	}
@@ -581,7 +582,15 @@ func handleJobStart(ctx context.Context, s *server, args json.RawMessage) (toolO
 		if !ok {
 			return toolOutput{}, errf("profile_not_found", "unknown profile %q; use list_models to see available profiles", profileName)
 		}
-		argv, err := prof.BuildArgv(a.Prompt)
+		if !prof.isEnabled() {
+			return toolOutput{}, errf("profile_disabled", "profile %q is disabled in the console", profileName)
+		}
+		modelOverride := strings.TrimSpace(a.Model)
+		effModel := prof.Model
+		if modelOverride != "" {
+			effModel = modelOverride
+		}
+		argv, err := prof.BuildArgvWithModel(a.Prompt, modelOverride)
 		if err != nil {
 			return toolOutput{}, errf("invalid_profile", "profile %q: %v", profileName, err)
 		}
@@ -595,7 +604,7 @@ func handleJobStart(ctx context.Context, s *server, args json.RawMessage) (toolO
 		if err != nil {
 			return toolOutput{}, errf("exec_failed", "%v", err)
 		}
-		s.auditJobStart(profileName, prof.Model, j.ID)
+		s.auditJobStart(profileName, effModel, j.ID)
 	} else {
 		if commandText == "" {
 			return toolOutput{}, errf("invalid_args", "command is required")

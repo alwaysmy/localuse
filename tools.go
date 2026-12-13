@@ -274,8 +274,9 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 			Schema: obj(map[string]any{
 				"command":     str("Command text, interpreted by the server-configured shell. Mutually exclusive with profile."),
 				"cwd":         str("Working directory, relative to the workspace root or absolute inside it"),
-				"profile":     str("Name of a configured model profile (see list_models). Mutually exclusive with command. When set, prompt is required."),
+				"profile":     str("Name of a configured agent profile (see list_models). Mutually exclusive with command. When set, prompt is required."),
 				"prompt":      str("Prompt text for a profile-based job. Required when profile is set."),
+				"model":       str("Optional model ID override (e.g. any model ID from Magpie returned by list_models) for a profile-based job; omit to use the profile's default model."),
 				"timeout_ms":  integer("Wall-clock limit in milliseconds (max 3600000)", 1800000),
 				"interactive": boolean("Allow the process to read stdin (no -NonInteractive); use with job_input", false),
 			}),
@@ -283,11 +284,14 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 		},
 		{
 			Name:        "list_models",
-			Title:       "List model profiles",
-			Description: "List configured model profiles with their backend, model, description and tags. Use this to discover which local CLI agents are available before calling job_start with a profile.",
+			Title:       "List agent profiles & Magpie models",
+			Description: "List configured local CLI agent profiles (with their default model, backend, tags, availability) plus live models available from the local Magpie gateway. Pass query to search all Magpie models; pass any Magpie model ID as job_start.model to override a profile's default model.",
 			ReadOnly:    true,
-			Schema:      obj(map[string]any{}),
-			Handler:     handleListModels,
+			Schema: obj(map[string]any{
+				"query": str("Optional case-insensitive filter across Magpie model IDs, display names, labels and providers"),
+				"limit": integer("Maximum Magpie models to return (default 30, max 200)", 30),
+			}),
+			Handler: handleListModels,
 		},
 		{
 			Name:        "job_query",
@@ -855,10 +859,13 @@ func handleGitDiff(ctx context.Context, s *server, args json.RawMessage) (toolOu
 }
 
 func handleListModels(ctx context.Context, s *server, args json.RawMessage) (toolOutput, error) {
-	profiles := s.profileList()
-	if len(profiles) == 0 {
-		return toolOutput{Text: `{"profiles":[],"notes":"No model profiles configured. Place a profiles.json in the working directory or use -profiles <path>."}`}, nil
+	var a struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
 	}
+	_ = json.Unmarshal(args, &a)
+
+	profiles := s.profileList()
 	type profileInfo struct {
 		Name        string   `json:"name"`
 		Backend     string   `json:"backend"`
@@ -866,13 +873,23 @@ func handleListModels(ctx context.Context, s *server, args json.RawMessage) (too
 		Description string   `json:"description"`
 		Tags        []string `json:"tags"`
 		Available   bool     `json:"available"`
+		Enabled     bool     `json:"enabled"`
+	}
+	type magpieSummary struct {
+		URL       string        `json:"url,omitempty"`
+		Connected bool          `json:"connected"`
+		Total     int           `json:"total"`
+		Shown     int           `json:"shown"`
+		Error     string        `json:"error,omitempty"`
+		Models    []magpieModel `json:"models,omitempty"`
 	}
 	out := struct {
 		Profiles []profileInfo `json:"profiles"`
+		Magpie   *magpieSummary `json:"magpie,omitempty"`
 		Notes    string        `json:"notes"`
 	}{
 		Profiles: make([]profileInfo, 0, len(profiles)),
-		Notes:    "Use job_start with profile=<name> and prompt=<text> to run an agent.",
+		Notes:    "Use job_start with profile=<name> and prompt=<text> to run an agent with its default model, or pass model=<magpie_model_id> to override the model dynamically. Pass query=<keyword> to list_models to search all Magpie models.",
 	}
 	for _, p := range profiles {
 		out.Profiles = append(out.Profiles, profileInfo{
@@ -882,7 +899,20 @@ func handleListModels(ctx context.Context, s *server, args json.RawMessage) (too
 			Description: p.Description,
 			Tags:        p.Tags,
 			Available:   backendAvailable(p),
+			Enabled:     p.isEnabled(),
 		})
+	}
+	if s.magpie != nil {
+		cat := s.magpie.Models(ctx, false)
+		filtered := filterMagpieModels(cat.Models, a.Query, a.Limit)
+		out.Magpie = &magpieSummary{
+			URL:       cat.URL,
+			Connected: cat.Connected,
+			Total:     cat.Total,
+			Shown:     len(filtered),
+			Error:     cat.Error,
+			Models:    filtered,
+		}
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	return toolOutput{Text: string(b)}, nil

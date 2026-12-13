@@ -6,291 +6,551 @@ import "html/template"
 // the project, and because the Go template is a raw string: it must contain no
 // backticks, so the inline script uses string concatenation throughout.
 const uiPageHTML = `<!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.name}} console</title>
+<title>{{.name}} Console</title>
+<link rel="icon" type="image/png" href="/icon.png">
 <style>
   :root{
-    --bg:#f3f4f6; --surface:#ffffff; --surface-2:#fafbfc; --well:#f7f8fa;
-    --line:#e4e7ec; --line-strong:#cfd4dc;
-    --fg:#16191d; --fg-muted:#5b6472; --fg-faint:#8a93a1;
-    --accent:#0b6bcb; --accent-hover:#095bb0; --accent-fg:#ffffff; --accent-soft:#e8f1fb;
-    --danger:#c0392b; --danger-soft:#fdefed;
-    --ok:#15803d; --ok-soft:#e6f4ea; --ok-line:#b7e0c3;
-    --warn:#a2590a; --warn-soft:#fdf3e3;
+    --bg:#f3f4f6; --sidebar:#f8f9fb; --surface:#ffffff; --surface-2:#fafbfc; --well:#f3f4f6;
+    --line:#e5e7eb; --line-strong:#d1d5db;
+    --fg:#111827; --fg-muted:#6b7280; --fg-faint:#9ca3af;
+    --accent:#111827; --accent-hover:#374151; --accent-fg:#ffffff; --accent-soft:#f3f4f6;
+    --blue:#2563eb; --blue-soft:#eff6ff;
+    --danger:#dc2626; --danger-soft:#fef2f2;
+    --ok:#16a34a; --ok-soft:#f0fdf4; --ok-line:#bbf7d0;
+    --warn:#d97706; --warn-soft:#fffbeb;
     --radius:12px; --radius-sm:8px;
-    --shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);
+    --shadow:0 1px 2px rgba(16,24,40,.04);
+    --shadow-lg:0 10px 30px rgba(16,24,40,.14),0 2px 8px rgba(16,24,40,.08);
     --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
   }
-  /* Dark tokens are applied twice: by the media query when the operator has no
-     explicit choice, and by data-theme="dark" when they picked dark themselves.
-     data-theme="light" opts out of the media query entirely. */
   @media (prefers-color-scheme: dark){
     :root:not([data-theme="light"]){
-      --bg:#0f1117; --surface:#171a21; --surface-2:#1b1f27; --well:#12151b;
-      --line:#262b35; --line-strong:#39404c;
+      --bg:#0f1117; --sidebar:#13161e; --surface:#171a21; --surface-2:#1c2029; --well:#12151c;
+      --line:#262b36; --line-strong:#383f4d;
       --fg:#e7eaf0; --fg-muted:#9aa4b2; --fg-faint:#6d7684;
-      --accent:#3b82f6; --accent-hover:#5b96f7; --accent-fg:#0b1220; --accent-soft:#16243a;
-      --danger:#f0705f; --danger-soft:#2c1a19;
-      --ok:#4ade80; --ok-soft:#13261a; --ok-line:#245536;
-      --warn:#e0a252; --warn-soft:#2a2115;
+      --accent:#e7eaf0; --accent-hover:#ffffff; --accent-fg:#0f1117; --accent-soft:#232834;
+      --blue:#3b82f6; --blue-soft:#172554;
+      --danger:#f87171; --danger-soft:#2c1618;
+      --ok:#4ade80; --ok-soft:#12291a; --ok-line:#1f4d2e;
+      --warn:#fbbf24; --warn-soft:#2b2112;
       --shadow:none;
+      --shadow-lg:0 14px 36px rgba(0,0,0,.55);
     }
   }
   :root[data-theme="dark"]{
-      --bg:#0f1117; --surface:#171a21; --surface-2:#1b1f27; --well:#12151b;
-      --line:#262b35; --line-strong:#39404c;
+      --bg:#0f1117; --sidebar:#13161e; --surface:#171a21; --surface-2:#1c2029; --well:#12151c;
+      --line:#262b36; --line-strong:#383f4d;
       --fg:#e7eaf0; --fg-muted:#9aa4b2; --fg-faint:#6d7684;
-      --accent:#3b82f6; --accent-hover:#5b96f7; --accent-fg:#0b1220; --accent-soft:#16243a;
-      --danger:#f0705f; --danger-soft:#2c1a19;
-      --ok:#4ade80; --ok-soft:#13261a; --ok-line:#245536;
-      --warn:#e0a252; --warn-soft:#2a2115;
+      --accent:#e7eaf0; --accent-hover:#ffffff; --accent-fg:#0f1117; --accent-soft:#232834;
+      --blue:#3b82f6; --blue-soft:#172554;
+      --danger:#f87171; --danger-soft:#2c1618;
+      --ok:#4ade80; --ok-soft:#12291a; --ok-line:#1f4d2e;
+      --warn:#fbbf24; --warn-soft:#2b2112;
       --shadow:none;
+      --shadow-lg:0 14px 36px rgba(0,0,0,.55);
   }
+
   *{box-sizing:border-box}
-  html,body{background:var(--bg);color:var(--fg)}
-  body{margin:0;padding:26px 20px 60px;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-  .wrap{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
-  h2{font-size:12px;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--fg-muted);margin:0}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg)}
+  body{font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
   code{font-family:var(--mono);font-size:12.5px}
   .muted{color:var(--fg-muted);font-size:12.5px}
 
-  /* ---- hero ---- */
-  .hero{display:grid;grid-template-columns:minmax(220px,1fr) auto auto;gap:16px 28px;align-items:center;
-        background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
-        box-shadow:var(--shadow);padding:18px 22px}
-  .hero-id{display:flex;align-items:center;gap:12px;min-width:0}
-  .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:none}
-  .dot.down{background:var(--danger);box-shadow:0 0 0 3px var(--danger-soft)}
-  .hero-name{font-size:16px;font-weight:650;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .hero-name .ver{color:var(--fg-faint);font-weight:500;font-size:12.5px}
-  .hero-sub{color:var(--fg-muted);font-size:12.5px;margin-top:1px}
-  .metrics{display:flex;gap:26px}
-  .metric{display:flex;flex-direction:column;gap:1px}
-  .metric-k{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg-faint)}
-  .metric-v{font-family:var(--mono);font-size:13px}
-  .hero-actions{display:flex;align-items:center;gap:10px;justify-self:end;flex-wrap:wrap}
+  /* ---- App Shell (Magpie-inspired sidebar) ---- */
+  .shell{display:grid;grid-template-columns:228px 1fr;min-height:100vh}
+  .sidebar{background:var(--sidebar);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:16px 12px;gap:18px;position:sticky;top:0;height:100vh;overflow-y:auto}
+  .brand{display:flex;align-items:center;gap:10px;padding:4px 8px}
+  .brand img{width:24px;height:24px;border-radius:6px;flex:none}
+  .brand-title{font-size:15px;font-weight:700;letter-spacing:-.01em}
+  .brand-ver{font-size:11.5px;color:var(--fg-faint);margin-left:auto;font-family:var(--mono)}
 
-  /* ---- cards ---- */
-  .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-  @media (max-width:900px){.grid-2{grid-template-columns:1fr}.hero{grid-template-columns:1fr;justify-items:start}.hero-actions{justify-self:start}.metrics{gap:20px}}
+  .nav-group{display:flex;flex-direction:column;gap:2px}
+  .nav-label{font-size:11px;font-weight:600;color:var(--fg-faint);padding:4px 10px 6px;letter-spacing:.04em}
+  .nav-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:8px;border:none;background:transparent;
+            color:var(--fg-muted);font:inherit;font-size:13.5px;font-weight:500;cursor:pointer;text-align:left;width:100%;transition:background .12s,color .12s}
+  .nav-item:hover{background:var(--well);color:var(--fg)}
+  .nav-item.active{background:var(--surface);color:var(--fg);font-weight:600;box-shadow:var(--shadow);border:1px solid var(--line)}
+  .nav-item .nav-count{margin-left:auto;font-size:11px;color:var(--fg-faint);font-family:var(--mono)}
+  .nav-ico{width:16px;text-align:center;font-size:13px;opacity:.85;flex:none}
+
+  .sidebar-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+  .status-pill{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--line);font-size:12px;color:var(--fg-muted)}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:none}
+  .dot.off{background:var(--fg-faint);box-shadow:none}
+  .dot.down{background:var(--danger);box-shadow:0 0 0 3px var(--danger-soft)}
+
+  /* ---- Main area ---- */
+  .main{display:flex;flex-direction:column;min-width:0}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 28px;border-bottom:1px solid var(--line);background:var(--surface);position:sticky;top:0;z-index:10}
+  .crumb{font-size:13.5px;color:var(--fg-muted);display:flex;align-items:center;gap:6px}
+  .crumb strong{color:var(--fg);font-weight:650}
+  .topbar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+  .content{max-width:980px;width:100%;margin:0 auto;padding:24px 28px 64px;display:flex;flex-direction:column;gap:18px}
+  .view{display:none;flex-direction:column;gap:16px}
+  .view.active{display:flex}
+
+  .page-intro{font-size:13px;color:var(--fg-muted);margin:0;line-height:1.55}
+  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+
+  /* ---- Cards & rows ---- */
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
   .card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 18px;border-bottom:1px solid var(--line);background:var(--surface-2)}
+  .card-h h2{margin:0;font-size:13px;font-weight:650;color:var(--fg)}
   .card-b{padding:16px 18px}
 
-  /* ---- key/value rows ---- */
-  .kv{display:grid;grid-template-columns:max-content 1fr;gap:7px 18px;margin:0}
-  .kv dt{color:var(--fg-faint);font-size:12.5px;white-space:nowrap}
-  .kv dd{margin:0;min-width:0;overflow-wrap:anywhere;font-size:13px}
-  .kv dd code{background:var(--well);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+  /* ---- Magpie-style Agent list ---- */
+  .agent-list{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:visible}
+  .agent-row{display:grid;grid-template-columns:minmax(220px,1fr) auto auto auto;align-items:center;gap:12px 16px;
+             padding:14px 18px;border-bottom:1px solid var(--line);transition:background .1s}
+  .agent-row:last-child{border-bottom:none}
+  .agent-row:hover{background:var(--surface-2)}
+  .agent-row.disabled{opacity:.55}
+  .agent-info{display:flex;align-items:center;gap:12px;min-width:0}
+  .agent-badge{width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;
+               font-family:var(--mono);font-size:11.5px;font-weight:700;flex:none;border:1px solid var(--line)}
+  .bg-omp{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+  .bg-codex{background:#ecfdf5;color:#047857;border-color:#a7f3d0}
+  .bg-pi{background:#fef3c7;color:#b45309;border-color:#fde68a}
+  .bg-opencode{background:#f3e8ff;color:#7e22ce;border-color:#e9d5ff}
+  .bg-default{background:var(--well);color:var(--fg-muted)}
+  :root[data-theme="dark"] .bg-omp{background:#1e1b4b;color:#a5b4fc;border-color:#312e81}
+  :root[data-theme="dark"] .bg-codex{background:#064e3b;color:#6ee7b7;border-color:#065f46}
+  :root[data-theme="dark"] .bg-pi{background:#451a03;color:#fcd34d;border-color:#78350f}
+  :root[data-theme="dark"] .bg-opencode{background:#3b0764;color:#d8b4fe;border-color:#581c87}
 
-  /* ---- tables ---- */
+  .agent-meta{min-width:0;display:flex;flex-direction:column;gap:2px}
+  .agent-title-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .agent-name{font-size:14px;font-weight:650;color:var(--fg)}
+  .agent-backend{font-size:11.5px;color:var(--fg-faint);font-family:var(--mono)}
+  .agent-sub{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .agent-sub .mini-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:none}
+  .agent-sub .mini-dot.missing{background:var(--danger)}
+
+  /* ---- Model picker button (Magpie style) ---- */
+  .model-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-width:220px;max-width:270px;
+             padding:6px 11px;border-radius:8px;border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);
+             font:inherit;font-size:12.5px;cursor:pointer;transition:border-color .12s,background .12s;text-align:left}
+  .model-btn:hover{background:var(--well);border-color:var(--fg-muted)}
+  .model-btn-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--mono);font-size:12px}
+  .model-btn-caret{color:var(--fg-faint);font-size:10px;flex:none}
+
+  /* ---- Popover for searchable model list ---- */
+  .popover{position:fixed;z-index:100;width:380px;max-width:calc(100vw - 24px);background:var(--surface);
+           border:1px solid var(--line-strong);border-radius:12px;box-shadow:var(--shadow-lg);display:none;flex-direction:column;overflow:hidden}
+  .popover.open{display:flex}
+  .popover-head{padding:10px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
+  .popover-head input{flex:1;font-size:12.5px;padding:6px 10px}
+  .popover-list{max-height:320px;overflow-y:auto;padding:6px}
+  .popover-group{font-size:10.5px;font-weight:650;text-transform:uppercase;letter-spacing:.06em;color:var(--fg-faint);padding:8px 8px 4px}
+  .popover-item{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;padding:7px 9px;border-radius:7px;border:none;
+                background:transparent;color:var(--fg);cursor:pointer;font:inherit}
+  .popover-item:hover{background:var(--well)}
+  .popover-item.selected{background:var(--blue-soft);color:var(--blue)}
+  .popover-item-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .popover-item-name{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .popover-item-ctx{font-size:11px;color:var(--fg-faint);font-family:var(--mono);flex:none}
+  .popover-item-id{font-size:11.5px;color:var(--fg-muted);font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .popover-foot{padding:8px 10px;border-top:1px solid var(--line);background:var(--surface-2);display:flex;gap:6px;align-items:center}
+  .popover-foot input{flex:1;font-size:12px;padding:5px 8px;font-family:var(--mono)}
+
+  /* ---- KPI grid & KV ---- */
+  .kpi-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+  .kpi{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;display:flex;flex-direction:column;gap:4px}
+  .kpi-k{font-size:11.5px;color:var(--fg-muted)}
+  .kpi-v{font-size:18px;font-weight:700;font-family:var(--mono);letter-spacing:-.02em}
+  .kv{display:grid;grid-template-columns:120px 1fr;gap:10px 16px;margin:0;align-items:center}
+  .kv dt{color:var(--fg-muted);font-size:13px}
+  .kv dd{margin:0;min-width:0;overflow-wrap:anywhere;font-size:13px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .kv dd code{background:var(--well);border:1px solid var(--line);border-radius:6px;padding:2px 8px}
+
+  /* ---- Tables ---- */
   table.tbl{width:100%;border-collapse:collapse}
-  table.tbl th{text-align:left;font-size:10.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--fg-faint);
-               font-weight:600;padding:0 10px 7px;border-bottom:1px solid var(--line)}
-  table.tbl td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:middle;font-size:13px}
+  table.tbl th{text-align:left;font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--fg-faint);
+               font-weight:600;padding:0 10px 8px;border-bottom:1px solid var(--line)}
+  table.tbl td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle;font-size:13px}
   table.tbl tr:last-child td{border-bottom:none}
-  table.tbl tbody tr:hover td{background:var(--well)}
-  .t-name{font-family:var(--mono);font-size:12.5px;font-weight:500;white-space:nowrap}
-  .t-purpose{color:var(--fg-muted);font-size:12.5px;max-width:520px}
+  table.tbl tbody tr:hover td{background:var(--surface-2)}
+  .t-name{font-family:var(--mono);font-size:12.5px;font-weight:600;white-space:nowrap}
+  .t-purpose{color:var(--fg-muted);font-size:12.5px}
   .col-actions{text-align:right;width:1%;white-space:nowrap}
 
-  /* ---- pills ---- */
-  .pill{display:inline-block;padding:1.5px 8px;border-radius:999px;font-size:10.5px;font-weight:600;
-        letter-spacing:.03em;border:1px solid transparent;white-space:nowrap;margin-right:6px}
-  .pill:last-child{margin-right:0}
+  /* ---- Pills & Badges ---- */
+  .pill{display:inline-block;padding:1.5px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent;white-space:nowrap;margin-right:4px}
   .pill-ro{color:var(--ok);background:var(--ok-soft);border-color:var(--ok-line)}
   .pill-dest{color:var(--warn);background:var(--warn-soft);border-color:color-mix(in srgb,var(--warn) 30%,transparent)}
   .pill-open{color:var(--fg-muted);background:var(--well);border-color:var(--line-strong)}
-  .badge{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;font-size:11.5px;font-weight:600}
+  .badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
   .badge-on{color:var(--ok);background:var(--ok-soft);border:1px solid var(--ok-line)}
   .badge-off{color:var(--fg-muted);background:var(--well);border:1px solid var(--line-strong)}
 
-  /* ---- buttons ---- */
-  .btn{font:inherit;font-size:12.5px;font-weight:550;padding:7px 14px;border-radius:var(--radius-sm);
+  /* ---- Buttons ---- */
+  .btn{font:inherit;font-size:12.5px;font-weight:550;padding:7px 13px;border-radius:8px;
        border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);cursor:pointer;
-       transition:background .12s,border-color .12s,color .12s;white-space:nowrap}
+       transition:background .12s,border-color .12s,color .12s;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
   .btn:hover{background:var(--well)}
-  .btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-  .btn-sm{padding:4px 10px;font-size:12px}
+  .btn-sm{padding:5px 10px;font-size:12px}
+  .btn-ghost{border-color:transparent;background:transparent;color:var(--fg-muted)}
+  .btn-ghost:hover{background:var(--well);color:var(--fg)}
   .btn-primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
   .btn-primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
   .btn-danger{background:var(--danger-soft);border-color:transparent;color:var(--danger)}
   .btn-danger:hover{background:var(--danger);color:#fff}
-  .btn-icon{min-width:56px;text-align:center;font-variant-numeric:tabular-nums}
   .btn:disabled{opacity:.45;cursor:default}
-  .btn:disabled:hover{background:var(--surface)}
 
-  /* ---- switch ---- */
+  /* ---- Switch (Magpie black/dark pill style) ---- */
   .switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none;min-width:0}
   .switch input{position:absolute;opacity:0;width:0;height:0}
-  .switch .track{position:relative;flex:none;width:38px;height:21px;border-radius:999px;
-                 background:var(--line-strong);transition:background .15s}
-  .switch .track::after{content:"";position:absolute;top:2.5px;left:2.5px;width:16px;height:16px;border-radius:50%;
-                        background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}
+  .switch .track{position:relative;flex:none;width:36px;height:20px;border-radius:999px;background:var(--line-strong);transition:background .15s}
+  .switch .track::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
+                        background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .15s}
   .switch input:checked+.track{background:var(--accent)}
-  .switch input:checked+.track::after{transform:translateX(17px)}
-  .switch input:focus-visible+.track{outline:2px solid var(--accent);outline-offset:2px}
-  .switch input:disabled+.track{opacity:.5}
+  .switch input:checked+.track::after{transform:translateX(16px)}
+  :root[data-theme="dark"] .switch input:checked+.track::after{background:#0f1117}
   .switch-text{display:flex;flex-direction:column;line-height:1.35}
-  .switch-title{font-size:13px;font-weight:550}
+  .switch-title{font-size:13.5px;font-weight:600}
   .switch-desc{font-size:12px;color:var(--fg-muted)}
 
-  /* ---- forms ---- */
-  input[type=text],textarea{font:inherit;font-size:13px;padding:7px 11px;border-radius:var(--radius-sm);
+  /* ---- Forms ---- */
+  input[type=text],textarea,select{font:inherit;font-size:13px;padding:7px 11px;border-radius:8px;
                    border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);min-width:0}
-  input[type=text]:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+  input[type=text]:focus,textarea:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-soft)}
   input[type=text]::placeholder,textarea::placeholder{color:var(--fg-faint)}
   textarea{width:100%;resize:vertical;line-height:1.45;font-family:var(--mono);font-size:12.5px}
-  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-  .add-row{margin-top:14px}
-  .add-row input#ws-path{flex:1;min-width:260px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .field{display:flex;flex-direction:column;gap:5px}
+  .field label{font-size:12px;font-weight:600;color:var(--fg-muted)}
 
-  /* ---- read-only fold ---- */
-  details.ro{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
-  details.ro>summary{cursor:pointer;font-size:12.5px;color:var(--fg-muted);list-style:none;
-                     display:flex;align-items:center;gap:8px;padding:2px 0}
+  /* ---- Modal (Profile editor) ---- */
+  .modal-bg{position:fixed;inset:0;background:rgba(15,17,23,.48);display:none;align-items:center;justify-content:center;z-index:90;padding:16px}
+  .modal-bg.open{display:flex}
+  .modal{background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow-lg);
+         width:540px;max-width:100%;max-height:90vh;overflow-y:auto;display:flex;flex-direction:column}
+  .modal-h{display:flex;align-items:center;justify-content:space-between;padding:15px 18px;border-bottom:1px solid var(--line)}
+  .modal-h h3{margin:0;font-size:15px;font-weight:650}
+  .modal-b{padding:18px;display:flex;flex-direction:column;gap:14px}
+  .modal-f{padding:13px 18px;border-top:1px solid var(--line);background:var(--surface-2);display:flex;justify-content:space-between;align-items:center;gap:10px}
+
+  /* ---- Fold & Toast ---- */
+  details.ro{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+  details.ro>summary{cursor:pointer;font-size:12.5px;color:var(--fg-muted);list-style:none;display:flex;align-items:center;gap:8px}
   details.ro>summary::-webkit-details-marker{display:none}
-  details.ro>summary::before{content:"";width:6px;height:6px;border-right:1.6px solid currentColor;
-                             border-bottom:1.6px solid currentColor;transform:rotate(-45deg);transition:transform .15s}
+  details.ro>summary::before{content:"";width:6px;height:6px;border-right:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(-45deg);transition:transform .15s}
   details.ro[open]>summary::before{transform:rotate(45deg)}
-  details.ro>summary:hover{color:var(--fg)}
   details.ro table{margin-top:10px}
   .toast{font-size:12.5px;min-height:18px}
   .toast.ok{color:var(--ok)}
   .toast.err{color:var(--danger)}
+
+  @media (max-width:860px){
+    .shell{grid-template-columns:1fr}
+    .sidebar{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px}
+    .nav-group{flex-direction:row;flex-wrap:wrap;align-items:center}
+    .nav-label,.sidebar-foot{display:none}
+    .kpi-grid{grid-template-columns:repeat(2,1fr)}
+    .agent-row{grid-template-columns:1fr;gap:10px}
+    .model-btn{max-width:none;width:100%}
+    .topbar,.content{padding-left:16px;padding-right:16px}
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/icon.png" alt="">
+      <span class="brand-title">{{.name}}</span>
+      <span class="brand-ver">v{{.version}}</span>
+    </div>
 
-  <header class="hero">
-    <div class="hero-id">
-      <span class="dot" id="dot" title="server state"></span>
-      <div style="min-width:0">
-        <div class="hero-name">{{.name}} <span class="ver">v{{.version}}</span></div>
-        <div class="hero-sub" id="hero-sub">loading…</div>
+    <div class="nav-group">
+      <div class="nav-label">使用</div>
+      <button class="nav-item active" data-view="agents"><span class="nav-ico">&gt;_</span>Agent 与模型<span class="nav-count" id="nav-cnt-agents"></span></button>
+      <button class="nav-item" data-view="workspaces"><span class="nav-ico">&#9633;</span>工作区<span class="nav-count" id="nav-cnt-ws"></span></button>
+      <button class="nav-item" data-view="overview"><span class="nav-ico">&#9673;</span>连接与概览</button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-label">配置</div>
+      <button class="nav-item" data-view="prompts"><span class="nav-ico">&#9998;</span>提示词与指令</button>
+      <button class="nav-item" data-view="security"><span class="nav-ico">&#9881;</span>工具与安全<span class="nav-count" id="nav-cnt-tools"></span></button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-label">观测</div>
+      <button class="nav-item" data-view="jobs"><span class="nav-ico">&#9654;</span>后台任务<span class="nav-count" id="nav-cnt-jobs"></span></button>
+    </div>
+
+    <div class="sidebar-foot">
+      <div class="status-pill">
+        <span class="dot" id="dot"></span>
+        <span id="sidebar-status">运行中</span>
       </div>
+      <button class="btn btn-sm" id="btn-theme" style="justify-content:center" title="Theme: auto" aria-label="Theme">Auto</button>
     </div>
-    <div class="metrics">
-      <div class="metric"><span class="metric-k">Uptime</span><span class="metric-v" id="m-uptime">—</span></div>
-      <div class="metric"><span class="metric-k">Tools</span><span class="metric-v" id="m-tools">—</span></div>
-      <div class="metric"><span class="metric-k">Shell</span><span class="metric-v" id="m-shell">—</span></div>
-    </div>
-    <div class="hero-actions">
-      <label class="switch" title="Publish this server on the internet">
-        <input type="checkbox" id="funnel-toggle">
-        <span class="track"></span>
-        <span class="switch-title" id="funnel-label">Public access</span>
-      </label>
-      <button class="btn" id="btn-copy">Copy MCP URL</button>
-      <button class="btn btn-danger" id="btn-rotate" title="Invalidate the current URL for every client">Reset key</button>
-      <button class="btn btn-icon" id="btn-theme" title="Theme: auto" aria-label="Theme">Auto</button>
-    </div>
-  </header>
+  </aside>
 
-  <div class="grid-2">
-    <section class="card">
-      <div class="card-h"><h2>Server</h2><span class="muted" id="server-note"></span></div>
-      <div class="card-b"><dl class="kv" id="kv-server"></dl></div>
-    </section>
-    <section class="card">
-      <div class="card-h"><h2>Public access</h2><span class="badge badge-off" id="tunnel-badge">unknown</span></div>
-      <div class="card-b"><dl class="kv" id="kv-tunnel"></dl></div>
-    </section>
+  <div class="main">
+    <header class="topbar">
+      <div class="crumb"><span id="crumb-group">使用</span> / <strong id="crumb-title">Agent 与模型</strong></div>
+      <div class="topbar-actions">
+        <label class="switch" title="通过 Tailscale Funnel 发布到公网">
+          <input type="checkbox" id="funnel-toggle">
+          <span class="track"></span>
+          <span class="muted" id="funnel-label">公网访问</span>
+        </label>
+        <button class="btn btn-sm" id="btn-copy">复制 MCP 地址</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- ===== VIEW: AGENTS & MODELS ===== -->
+      <section class="view active" id="view-agents">
+        <p class="page-intro">
+          这里管理本机 CLI Agent 及其<strong>默认模型</strong>；主 Agent 调用 <code>job_start</code> 时，也可以直接传入 <code>model</code> 参数，动态调用 Magpie 网关里的任意模型。
+        </p>
+        <div class="toolbar">
+          <div class="row">
+            <span class="badge badge-off" id="magpie-badge">Magpie 检测中…</span>
+            <span class="toast" id="profiles-msg"></span>
+          </div>
+          <div class="row">
+            <button class="btn btn-sm" id="btn-magpie-refresh">刷新 Magpie 模型</button>
+            <button class="btn btn-primary btn-sm" id="btn-profile-new">+ 新建配置</button>
+          </div>
+        </div>
+        <div class="agent-list" id="agent-list"></div>
+      </section>
+
+      <!-- ===== VIEW: WORKSPACES ===== -->
+      <section class="view" id="view-workspaces">
+        <p class="page-intro">配置允许 MCP 工具访问的本地目录边界，所有文件读写与补丁操作均限制在这些工作区内。</p>
+        <section class="card">
+          <div class="card-h"><h2>已配置工作区</h2><span class="toast" id="ws-msg"></span></div>
+          <div class="card-b">
+            <table class="tbl" id="workspaces">
+              <thead><tr><th>名称</th><th>路径</th><th class="col-actions"></th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <div class="row" style="margin-top:14px">
+              <input type="text" id="ws-name" placeholder="名称（可选，默认取目录名）" style="width:190px">
+              <input type="text" id="ws-path" placeholder="D:\path\to\project" style="flex:1;min-width:240px">
+              <button class="btn" id="btn-ws-pick">选择文件夹…</button>
+              <button class="btn btn-primary" id="btn-ws-add">添加工作区</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- ===== VIEW: OVERVIEW ===== -->
+      <section class="view" id="view-overview">
+        <div class="kpi-grid">
+          <div class="kpi"><span class="kpi-k">运行时长</span><span class="kpi-v" id="m-uptime">—</span></div>
+          <div class="kpi"><span class="kpi-k">MCP 工具数</span><span class="kpi-v" id="m-tools">—</span></div>
+          <div class="kpi"><span class="kpi-k">默认 Shell</span><span class="kpi-v" id="m-shell">—</span></div>
+          <div class="kpi"><span class="kpi-k">Magpie 模型</span><span class="kpi-v" id="m-magpie">—</span></div>
+        </div>
+
+        <section class="card">
+          <div class="card-h"><h2>公网接入与连接信息</h2><span class="badge badge-off" id="tunnel-badge">未知</span></div>
+          <div class="card-b">
+            <dl class="kv" id="kv-connection"></dl>
+            <details class="ro" id="tunnel-raw-wrap" style="display:none">
+              <summary>查看 Tailscale 原始诊断输出</summary>
+              <pre id="tunnel-raw" style="margin:10px 0 0;padding:10px 12px;border-radius:8px;background:var(--well);border:1px solid var(--line);font-family:var(--mono);font-size:12px;overflow:auto;white-space:pre-wrap"></pre>
+            </details>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>访问密钥</h2><span class="muted">.runtime/secret.key</span></div>
+          <div class="card-b">
+            <div class="row" style="justify-content:space-between">
+              <div>
+                <code id="key-masked">—</code>
+                <div class="muted" style="margin-top:4px">重置密钥后，所有已连接的客户端需要重新粘贴新的 MCP 地址。</div>
+              </div>
+              <button class="btn btn-danger btn-sm" id="btn-rotate">重置密钥</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- ===== VIEW: PROMPTS ===== -->
+      <section class="view" id="view-prompts">
+        <p class="page-intro">预置开关与自定义提示词会在下次 MCP <code>initialize</code> 握手时生效，无需重启服务。</p>
+        <section class="card">
+          <div class="card-h"><h2>预置提示词开关</h2><span class="toast" id="prompt-msg"></span></div>
+          <div class="card-b">
+            <div id="prompt-presets" style="display:flex;flex-direction:column;gap:14px"></div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>自定义指令</h2><span class="muted">追加到 initialize instructions</span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:10px">
+            <textarea id="opt-custom-prompt" rows="5" placeholder="例如：修改代码后总是跑 go test；优先使用 omp 或 codex-astra-6.3-low 作为子代理…"></textarea>
+            <div class="row">
+              <button class="btn btn-primary btn-sm" id="btn-save-prompt">保存自定义指令</button>
+              <button class="btn btn-sm" id="btn-clear-prompt">清空</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- ===== VIEW: SECURITY & TOOLS ===== -->
+      <section class="view" id="view-security">
+        <section class="card">
+          <div class="card-h"><h2>出站脱敏</h2><span class="muted">立即生效，无需重启</span></div>
+          <div class="card-b">
+            <label class="switch">
+              <input type="checkbox" id="opt-redact">
+              <span class="track"></span>
+              <span class="switch-text">
+                <span class="switch-title">对工具输出中的凭据自动脱敏</span>
+                <span class="switch-desc">在结果离开本机前遮蔽 API Key、Token 和私钥块（默认关闭）。</span>
+              </span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>MCP 工具与确认卡</h2><span class="muted" id="tools-summary"></span></div>
+          <div class="card-b">
+            <table class="tbl" id="tools-writable">
+              <thead><tr><th>工具</th><th>属性</th><th>审批确认卡</th><th>用途</th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <details class="ro">
+              <summary>只读工具（默认免确认）</summary>
+              <table class="tbl" id="tools-readonly">
+                <thead><tr><th>工具</th><th>属性</th><th>用途</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </details>
+          </div>
+        </section>
+      </section>
+
+      <!-- ===== VIEW: JOBS ===== -->
+      <section class="view" id="view-jobs">
+        <section class="card">
+          <div class="card-h">
+            <h2>后台任务</h2>
+            <div class="row">
+              <span class="toast" id="jobs-msg"></span>
+              <button class="btn btn-danger btn-sm" id="btn-cancel-all">停止全部运行中任务</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <table class="tbl" id="jobs">
+              <thead><tr><th>ID</th><th>状态</th><th>退出码</th><th>开始时间</th><th>命令</th><th class="col-actions"></th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
   </div>
+</div>
 
-  <section class="card">
-    <div class="card-h"><h2>Workspaces</h2><span class="toast" id="ws-msg"></span></div>
-    <div class="card-b">
-      <table class="tbl" id="workspaces">
-        <thead><tr><th>Name</th><th>Path</th><th class="col-actions"></th></tr></thead>
-        <tbody></tbody>
-      </table>
-      <div class="row add-row">
-        <input type="text" id="ws-name" placeholder="name (optional)" size="18">
-        <input type="text" id="ws-path" placeholder="D:\\path\\to\\project">
-        <button class="btn btn-primary" id="btn-ws-add">Add workspace</button>
-      </div>
+<!-- ===== Searchable Magpie Model Picker Popover ===== -->
+<div class="popover" id="model-popover">
+  <div class="popover-head">
+    <input type="text" id="popover-search" placeholder="搜索 Magpie 模型（id / 名称 / 路由组）…">
+  </div>
+  <div class="popover-list" id="popover-list"></div>
+  <div class="popover-foot">
+    <input type="text" id="popover-custom" placeholder="或直接输入自定义模型 ID">
+    <button class="btn btn-primary btn-sm" id="popover-custom-apply">使用</button>
+  </div>
+</div>
+
+<!-- ===== Profile Edit / Create Modal ===== -->
+<div class="modal-bg" id="profile-modal-bg">
+  <div class="modal">
+    <div class="modal-h">
+      <h3 id="pm-title">编辑 Agent 配置</h3>
+      <button class="btn btn-ghost btn-sm" id="pm-close">✕</button>
     </div>
-  </section>
-
-  <section class="card">
-    <div class="card-h"><h2>Behaviour</h2><span class="muted">applies to the next request, no restart</span></div>
-    <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
-      <label class="switch">
-        <input type="checkbox" id="opt-redact">
-        <span class="track"></span>
-        <span class="switch-text">
-          <span class="switch-title">Redact credentials in tool output</span>
-          <span class="switch-desc">Mask API keys, tokens and private-key blocks before results leave this machine.</span>
-        </span>
-      </label>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-h"><h2>Instructions &amp; Prompts</h2><span class="toast" id="prompt-msg"></span></div>
-    <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
-      <div id="prompt-presets" style="display:flex;flex-direction:column;gap:12px"></div>
-      <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:8px">
-        <label for="opt-custom-prompt" class="switch-title">Custom instructions</label>
-        <span class="switch-desc">Appended to MCP initialize instructions (applies on the next session / initialize).</span>
-        <textarea id="opt-custom-prompt" rows="4" placeholder="e.g. Always run go test after edits; prefer omp for subagents..."></textarea>
-        <div class="row">
-          <button class="btn btn-primary btn-sm" id="btn-save-prompt">Save custom prompt</button>
-          <button class="btn btn-sm" id="btn-clear-prompt">Clear</button>
+    <div class="modal-b">
+      <div class="row">
+        <div class="field" style="flex:1">
+          <label for="pm-name">配置名称（profile）</label>
+          <input type="text" id="pm-name" placeholder="例如 codex-astra-6.3-low">
+        </div>
+        <div class="field" style="width:160px">
+          <label for="pm-backend">Backend</label>
+          <input type="text" id="pm-backend" placeholder="omp / codex / pi / opencode">
         </div>
       </div>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-h"><h2>Tools</h2><span class="muted" id="tools-summary"></span></div>
-    <div class="card-b">
-      <table class="tbl" id="tools-writable">
-        <thead><tr><th>Name</th><th>Hints</th><th>Allow card</th><th>Purpose</th></tr></thead>
-        <tbody></tbody>
-      </table>
-      <details class="ro">
-        <summary>Read-only tools — never ask for confirmation</summary>
-        <table class="tbl" id="tools-readonly">
-          <thead><tr><th>Name</th><th>Hints</th><th>Purpose</th></tr></thead>
-          <tbody></tbody>
-        </table>
-      </details>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-h"><h2>Jobs</h2><span class="toast" id="jobs-msg"></span></div>
-    <div class="card-b">
-      <div class="row" style="margin-bottom:12px">
-        <button class="btn btn-danger btn-sm" id="btn-cancel-all">Stop all running jobs</button>
+      <div class="field">
+        <label for="pm-model">默认模型 ID</label>
+        <input type="text" id="pm-model" placeholder="例如 gpt-6.3-astra 或 office/group/qwen4-35b-a3b" style="font-family:var(--mono)">
       </div>
-      <table class="tbl" id="jobs">
-        <thead><tr><th>Id</th><th>Status</th><th>Exit</th><th>Started</th><th>Command</th><th class="col-actions"></th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="field">
+        <label for="pm-command">命令模板（每行一个参数，支持 {model} 和 {prompt}）</label>
+        <textarea id="pm-command" rows="5" placeholder="codex&#10;exec&#10;--ephemeral&#10;--full-auto&#10;-m&#10;{model}&#10;-c&#10;model_reasoning_effort=low&#10;{prompt}"></textarea>
+      </div>
+      <div class="field">
+        <label for="pm-tags">标签（逗号分隔）</label>
+        <input type="text" id="pm-tags" placeholder="coding, fast, default">
+      </div>
+      <div class="field">
+        <label for="pm-desc">说明</label>
+        <input type="text" id="pm-desc" placeholder="简述适用场景，展示给主 Agent 参考">
+      </div>
+      <div class="toast" id="pm-err"></div>
     </div>
-  </section>
-
+    <div class="modal-f">
+      <button class="btn btn-danger btn-sm" id="pm-delete" style="display:none">删除配置</button>
+      <div class="row" style="margin-left:auto">
+        <button class="btn btn-sm" id="pm-cancel">取消</button>
+        <button class="btn btn-primary btn-sm" id="pm-save">保存</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
-// Pick the saved theme before the first paint; otherwise a dark-mode machine
-// flashes dark, then repaints light once the toggle's state loads.
 (function () {
   try {
     var t = localStorage.getItem('ui-theme');
     if (t === 'light' || t === 'dark') { document.documentElement.dataset.theme = t; }
   } catch (e) {}
 })();
+
 var $ = function (id) { return document.getElementById(id); };
 var UI_HEADERS = { 'Content-Type': 'application/json', 'X-Local-UI': '1' };
 var lastState = null;
+var magpieCatalog = { connected: false, total: 0, models: [] };
+var popoverProfile = null;
+var editingProfileName = null;
+
+var VIEW_META = {
+  agents:     ['使用', 'Agent 与模型'],
+  workspaces: ['使用', '工作区'],
+  overview:   ['使用', '连接与概览'],
+  prompts:    ['配置', '提示词与指令'],
+  security:   ['配置', '工具与安全'],
+  jobs:       ['观测', '后台任务']
+};
+
+function switchView(name) {
+  if (!VIEW_META[name]) { name = 'agents'; }
+  document.querySelectorAll('.nav-item').forEach(function (b) {
+    b.classList.toggle('active', b.getAttribute('data-view') === name);
+  });
+  document.querySelectorAll('.view').forEach(function (v) {
+    v.classList.toggle('active', v.id === 'view-' + name);
+  });
+  $('crumb-group').textContent = VIEW_META[name][0];
+  $('crumb-title').textContent = VIEW_META[name][1];
+  try { localStorage.setItem('ui-view', name); } catch (e) {}
+}
 
 var THEMES = ['auto', 'light', 'dark'];
 function currentTheme() {
@@ -308,13 +568,14 @@ function applyTheme(t) {
     try { localStorage.setItem('ui-theme', t); } catch (e) {}
   }
   var btn = $('btn-theme');
-  btn.textContent = t === 'auto' ? 'Auto' : (t === 'light' ? 'Light' : 'Dark');
+  btn.textContent = t === 'auto' ? '主题：跟随系统' : (t === 'light' ? '主题：浅色' : '主题：深色');
   btn.title = 'Theme: ' + t + ' (click to change)';
 }
 function cycleTheme() {
   var i = THEMES.indexOf(currentTheme());
   applyTheme(THEMES[(i + 1) % THEMES.length]);
 }
+
 function el(tag, text, cls) {
   var n = document.createElement(tag);
   if (text !== undefined && text !== null) { n.textContent = String(text); }
@@ -323,27 +584,36 @@ function el(tag, text, cls) {
 }
 function toast(id, msg, ok) {
   var n = $(id);
+  if (!n) { return; }
   n.textContent = msg || '';
   n.className = 'toast ' + (msg ? (ok ? 'ok' : 'err') : '');
 }
-function kv(rows) {
-  var host = $('kv-server');
-  return host;
+function fmtCtx(n) {
+  if (!n) { return ''; }
+  if (n >= 1000000) { return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M'; }
+  if (n >= 1000) { return Math.round(n / 1000) + 'k'; }
+  return String(n);
 }
-function fillKv(host, rows) {
-  host.replaceChildren();
-  rows.forEach(function (pair) {
-    host.appendChild(el('dt', pair[0]));
-    var dd = el('dd');
-    if (pair[2]) { dd.innerHTML = pair[1]; } else { dd.appendChild(el('code', pair[1] === undefined ? '—' : pair[1])); }
-    host.appendChild(dd);
-  });
+function badgeClass(backend) {
+  var b = (backend || '').toLowerCase();
+  if (b === 'omp') { return 'bg-omp'; }
+  if (b === 'codex') { return 'bg-codex'; }
+  if (b === 'pi') { return 'bg-pi'; }
+  if (b === 'opencode' || b === 'openchamber') { return 'bg-opencode'; }
+  return 'bg-default';
+}
+function badgeShort(backend) {
+  var b = (backend || '').toLowerCase();
+  if (b === 'codex') { return 'CDX'; }
+  if (b === 'opencode') { return 'OC'; }
+  if (b.length <= 3) { return b.toUpperCase() || 'AGT'; }
+  return b.slice(0, 3).toUpperCase();
 }
 function pillHints(t) {
   var frag = document.createDocumentFragment();
-  if (t.read_only) { frag.appendChild(el('span', 'read-only', 'pill pill-ro')); }
-  if (t.destructive) { frag.appendChild(el('span', 'destructive', 'pill pill-dest')); }
-  if (t.open_world) { frag.appendChild(el('span', 'open-world', 'pill pill-open')); }
+  if (t.read_only) { frag.appendChild(el('span', '只读', 'pill pill-ro')); }
+  if (t.destructive) { frag.appendChild(el('span', '写入/执行', 'pill pill-dest')); }
+  if (t.open_world) { frag.appendChild(el('span', '外部交互', 'pill pill-open')); }
   return frag;
 }
 
@@ -352,34 +622,38 @@ function render(s) {
   $('m-uptime').textContent = s.uptime || '—';
   $('m-tools').textContent = String((s.tools || []).length);
   $('m-shell').textContent = s.shell || '—';
+  $('m-magpie').textContent = (s.magpie && s.magpie.connected) ? String(s.magpie.total) : '离线';
+
+  $('nav-cnt-agents').textContent = String((s.profile_details || []).length);
+  $('nav-cnt-ws').textContent = String((s.workspaces || []).length);
+  $('nav-cnt-tools').textContent = String((s.tools || []).length);
+  var runningJobs = (s.jobs || []).filter(function (j) { return j.status === 'running'; }).length;
+  $('nav-cnt-jobs').textContent = runningJobs > 0 ? String(runningJobs) : '';
 
   var tunnel = s.tunnel;
   var published = !!(tunnel && tunnel.enabled);
   $('dot').className = 'dot';
-  $('hero-sub').textContent = published
-    ? 'Running · published to the internet'
-    : 'Running · reachable from this machine only';
-
-  var toggle = $('funnel-toggle');
-  toggle.checked = published;
-  $('funnel-label').textContent = published ? 'Public: on' : 'Public: off';
-  $('tunnel-badge').textContent = published ? 'published' : 'not published';
+  $('sidebar-status').textContent = published ? '运行中 · 已发布公网' : '运行中 · 仅本机';
+  $('funnel-toggle').checked = published;
+  $('funnel-label').textContent = published ? '公网：已开启' : '公网：已关闭';
+  $('tunnel-badge').textContent = published ? '已发布到公网' : '未发布（仅本机）';
   $('tunnel-badge').className = 'badge ' + (published ? 'badge-on' : 'badge-off');
 
-  fillKv($('kv-server'), [
-    ['Name', s.name],
-    ['Roots', (s.roots || []).join('   ')],
-    ['Shell', s.shell],
-    ['Key', s.key_masked + '  ·  .runtime/secret.key'],
-    ['Profiles', (s.profiles || []).join(', ') || 'none']
-  ]);
-  fillKv($('kv-tunnel'), [
-    ['Provider', tunnel ? tunnel.provider : 'disabled'],
-    ['Public URL', (tunnel && tunnel.public_url) || '—'],
-    ['Detail', ((tunnel && tunnel.detail) || '—').slice(0, 160)]
-  ]);
+  var mb = $('magpie-badge');
+  if (s.magpie && s.magpie.connected) {
+    mb.textContent = 'Magpie 已接入 · ' + s.magpie.total + ' 个可用模型';
+    mb.className = 'badge badge-on';
+  } else {
+    mb.textContent = 'Magpie 未连接' + (s.magpie && s.magpie.error ? '（' + s.magpie.error + '）' : '');
+    mb.className = 'badge badge-off';
+  }
 
+  renderConnection(s, tunnel, published);
+  $('key-masked').textContent = s.key_masked || '—';
+  renderAgents(s.profile_details || []);
   renderWorkspaces(s.workspaces || []);
+  renderTools(s.tools || []);
+  renderJobs(s.jobs || []);
 
   if (s.settings) {
     $('opt-redact').checked = s.settings.redact_output !== false;
@@ -389,30 +663,377 @@ function render(s) {
   if (cpEl && !window._customPromptDirty && document.activeElement !== cpEl) {
     cpEl.value = s.custom_prompt || '';
   }
+}
 
-  var list = s.tools || [];
+function renderConnection(s, tunnel, published) {
+  var dl = $('kv-connection');
+  dl.replaceChildren();
+  var rows = [
+    ['本机监听', 'http://' + (s.listen_addr || '127.0.0.1:8787')],
+    ['隧道方式', tunnel ? tunnel.provider : 'disabled'],
+    ['公网地址', published && tunnel.public_url ? tunnel.public_url : '未发布'],
+    ['转发目标', published ? 'HTTPS 443 → http://' + (s.listen_addr || '127.0.0.1:8787') : '—']
+  ];
+  rows.forEach(function (r) {
+    dl.appendChild(el('dt', r[0]));
+    var dd = el('dd');
+    dd.appendChild(el('code', r[1]));
+    dl.appendChild(dd);
+  });
+  var rawWrap = $('tunnel-raw-wrap');
+  if (tunnel && tunnel.detail) {
+    rawWrap.style.display = '';
+    $('tunnel-raw').textContent = tunnel.detail;
+  } else {
+    rawWrap.style.display = 'none';
+  }
+}
+
+function renderAgents(list) {
+  var host = $('agent-list');
+  host.replaceChildren();
+  if (!list.length) {
+    var empty = el('div', '尚未配置任何 Agent，点击右上角「+ 新建配置」添加。', 'muted');
+    empty.style.padding = '28px';
+    empty.style.textAlign = 'center';
+    host.appendChild(empty);
+    return;
+  }
+  list.forEach(function (p) {
+    var row = el('div', null, 'agent-row' + (p.enabled ? '' : ' disabled'));
+
+    // Col 1: Icon + Name + Status
+    var info = el('div', null, 'agent-info');
+    info.appendChild(el('div', badgeShort(p.backend), 'agent-badge ' + badgeClass(p.backend)));
+    var meta = el('div', null, 'agent-meta');
+    var titleLine = el('div', null, 'agent-title-line');
+    titleLine.appendChild(el('span', p.name, 'agent-name'));
+    titleLine.appendChild(el('span', p.backend, 'agent-backend'));
+    meta.appendChild(titleLine);
+
+    var sub = el('div', null, 'agent-sub');
+    sub.appendChild(el('span', '', 'mini-dot' + (p.available ? '' : ' missing')));
+    var statusText = p.available ? '已就绪' : '未在 PATH 找到命令';
+    if (p.description) { statusText += ' · ' + p.description; }
+    sub.appendChild(el('span', statusText));
+    sub.title = statusText;
+    meta.appendChild(sub);
+    info.appendChild(meta);
+    row.appendChild(info);
+
+    // Col 2: Edit button
+    var editBtn = el('button', '详情 ›', 'btn btn-ghost btn-sm');
+    editBtn.onclick = function () { openProfileModal(p); };
+    row.appendChild(editBtn);
+
+    // Col 3: Model selector button (Magpie style)
+    var mBtn = el('button', null, 'model-btn');
+    mBtn.title = '默认模型：' + (p.model || '未设置') + '（点击切换）';
+    mBtn.appendChild(el('span', p.model || '选择默认模型…', 'model-btn-text'));
+    mBtn.appendChild(el('span', '▾', 'model-btn-caret'));
+    mBtn.onclick = function (ev) {
+      ev.stopPropagation();
+      openModelPopover(p, mBtn);
+    };
+    row.appendChild(mBtn);
+
+    // Col 4: Enable switch
+    var sw = el('label', null, 'switch');
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = !!p.enabled;
+    cb.onchange = function () {
+      saveProfile({ name: p.name, enabled: cb.checked }, function () {});
+    };
+    sw.appendChild(cb);
+    sw.appendChild(el('span', '', 'track'));
+    row.appendChild(sw);
+
+    host.appendChild(row);
+  });
+}
+
+function openModelPopover(profile, anchorEl) {
+  popoverProfile = profile;
+  var pop = $('model-popover');
+  var rect = anchorEl.getBoundingClientRect();
+  var top = Math.min(window.innerHeight - 410, rect.bottom + 6);
+  if (top < 12) { top = 12; }
+  var left = Math.min(window.innerWidth - 392, Math.max(12, rect.right - 380));
+  pop.style.top = top + 'px';
+  pop.style.left = left + 'px';
+  pop.classList.add('open');
+  $('popover-search').value = '';
+  $('popover-custom').value = profile.model || '';
+  renderPopoverList('');
+  $('popover-search').focus();
+  if (!magpieCatalog.models || !magpieCatalog.models.length) {
+    loadMagpieModels(false);
+  }
+}
+
+function closeModelPopover() {
+  $('model-popover').classList.remove('open');
+  popoverProfile = null;
+}
+
+function renderPopoverList(query) {
+  var listEl = $('popover-list');
+  listEl.replaceChildren();
+  var models = magpieCatalog.models || [];
+  if (!models.length) {
+    var msg = el('div', magpieCatalog.connected ? '无匹配模型' : '未能从 Magpie 拉取模型列表，可在下方直接输入模型 ID。', 'muted');
+    msg.style.padding = '14px';
+    listEl.appendChild(msg);
+    return;
+  }
+  var q = (query || '').trim().toLowerCase();
+  var groups = [];
+  var others = [];
+  models.forEach(function (m) {
+    if (q) {
+      var hay = ((m.id || '') + ' ' + (m.display_name || '') + ' ' + (m.label || '') + ' ' + (m.owned_by || '')).toLowerCase();
+      if (hay.indexOf(q) === -1) { return; }
+    }
+    if (m.routing_group) { groups.push(m); } else { others.push(m); }
+  });
+  var curModel = popoverProfile ? popoverProfile.model : '';
+  function appendSection(title, items) {
+    if (!items.length) { return; }
+    listEl.appendChild(el('div', title + ' (' + items.length + ')', 'popover-group'));
+    items.slice(0, 80).forEach(function (m) {
+      var btn = el('button', null, 'popover-item' + (m.id === curModel ? ' selected' : ''));
+      var top = el('div', null, 'popover-item-top');
+      top.appendChild(el('span', m.display_name || m.id, 'popover-item-name'));
+      var ctx = fmtCtx(m.context_length);
+      if (ctx) { top.appendChild(el('span', ctx, 'popover-item-ctx')); }
+      btn.appendChild(top);
+      btn.appendChild(el('div', m.id, 'popover-item-id'));
+      btn.onclick = function () {
+        if (!popoverProfile) { return; }
+        var target = popoverProfile.name;
+        closeModelPopover();
+        saveProfile({ name: target, model: m.id }, function () {});
+      };
+      listEl.appendChild(btn);
+    });
+  }
+  appendSection('路由组 Routing Groups', groups);
+  appendSection('全部模型', others);
+  if (!groups.length && !others.length) {
+    var none = el('div', '没有匹配「' + query + '」的模型', 'muted');
+    none.style.padding = '14px';
+    listEl.appendChild(none);
+  }
+}
+
+function openProfileModal(p) {
+  editingProfileName = p ? p.name : null;
+  $('pm-title').textContent = p ? ('编辑配置：' + p.name) : '新建 Agent 配置';
+  $('pm-name').value = p ? p.name : '';
+  $('pm-name').disabled = !!p;
+  $('pm-backend').value = p ? p.backend : 'omp';
+  $('pm-model').value = p ? p.model : '';
+  $('pm-command').value = p ? (p.command || []).join('\n') : 'omp\n-p\n--mode\ntext\n--provider\nmagpie\n--model\n{model}\n{prompt}';
+  $('pm-tags').value = p ? (p.tags || []).join(', ') : 'coding';
+  $('pm-desc').value = p ? (p.description || '') : '';
+  $('pm-delete').style.display = p ? '' : 'none';
+  toast('pm-err', '', true);
+  $('profile-modal-bg').classList.add('open');
+}
+
+function closeProfileModal() {
+  $('profile-modal-bg').classList.remove('open');
+}
+
+function saveProfile(payload, done) {
+  fetch('/ui/api/profiles/save', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify(payload) })
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+      if (res.ok) {
+        toast('profiles-msg', '已保存到 profiles.json', true);
+        if (res.state) { render(res.state); }
+        if (done) { done(true); }
+      } else {
+        toast('profiles-msg', res.error || '保存失败', false);
+        toast('pm-err', res.error || '保存失败', false);
+        if (done) { done(false); }
+      }
+    })
+    .catch(function (e) {
+      toast('profiles-msg', '保存失败：' + e, false);
+      if (done) { done(false); }
+    });
+}
+
+function deleteProfile(name) {
+  if (!confirm('确认删除配置「' + name + '」？')) { return; }
+  fetch('/ui/api/profiles/delete', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ name: name }) })
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+      if (res.ok) {
+        closeProfileModal();
+        toast('profiles-msg', '已删除 ' + name, true);
+        if (res.state) { render(res.state); }
+      } else {
+        toast('pm-err', res.error || '删除失败', false);
+      }
+    });
+}
+
+function loadMagpieModels(forceRefresh) {
+  var url = '/ui/api/magpie/models' + (forceRefresh ? '?refresh=1' : '');
+  fetch(url)
+    .then(function (r) { return r.json(); })
+    .then(function (cat) {
+      magpieCatalog = cat || { connected: false, total: 0, models: [] };
+      if ($('model-popover').classList.contains('open')) {
+        renderPopoverList($('popover-search').value);
+      }
+      if (forceRefresh) {
+        toast('profiles-msg', magpieCatalog.connected ? ('已刷新：' + magpieCatalog.total + ' 个模型') : ('Magpie 未连接：' + (magpieCatalog.error || '')), magpieCatalog.connected);
+        refresh();
+      }
+    })
+    .catch(function () {});
+}
+
+function renderWorkspaces(list) {
+  var body = $('workspaces').querySelector('tbody');
+  body.replaceChildren();
+  if (!list.length) {
+    var tr = el('tr');
+    var td = el('td', '暂无工作区', 'muted');
+    td.colSpan = 3;
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+  list.forEach(function (w) {
+    var tr = el('tr');
+    tr.appendChild(el('td', w.name, 't-name'));
+    var ptd = el('td');
+    ptd.appendChild(el('code', w.path));
+    tr.appendChild(ptd);
+    var act = el('td', null, 'col-actions');
+    var rm = el('button', '移除', 'btn btn-danger btn-sm');
+    rm.onclick = function () { wsAction('remove', { name: w.name }); };
+    act.appendChild(rm);
+    tr.appendChild(act);
+    body.appendChild(tr);
+  });
+}
+
+function pickWorkspaceFolder() {
+  var btn = $('btn-ws-pick');
+  btn.disabled = true;
+  btn.textContent = '等待选择…';
+  toast('ws-msg', '', true);
+  fetch('/ui/api/pick-folder', {
+    method: 'POST',
+    headers: UI_HEADERS,
+    body: JSON.stringify({ initial_dir: $('ws-path').value.trim() })
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+      if (res.ok && res.path) {
+        $('ws-path').value = res.path;
+        if (!$('ws-name').value.trim()) {
+          var parts = res.path.replace(/[\\/]+$/, '').split(/[\\/]/);
+          var base = parts[parts.length - 1];
+          if (base) { $('ws-name').value = base; }
+        }
+        toast('ws-msg', '已选择：' + res.path, true);
+      } else if (res.error) {
+        toast('ws-msg', res.error, false);
+      }
+    })
+    .catch(function (e) { toast('ws-msg', '打开选择器失败：' + e, false); })
+    .finally(function () {
+      btn.disabled = false;
+      btn.textContent = '选择文件夹…';
+    });
+}
+
+function wsAction(action, body) {
+  toast('ws-msg', '', true);
+  fetch('/ui/api/workspaces/' + action, { method: 'POST', headers: UI_HEADERS, body: JSON.stringify(body) })
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+      if (res.ok) {
+        if (action === 'add') { $('ws-name').value = ''; $('ws-path').value = ''; }
+        toast('ws-msg', action === 'add' ? '已添加工作区' : '已移除工作区', true);
+        if (res.state) { render(res.state); }
+      } else {
+        toast('ws-msg', res.error || '操作失败', false);
+      }
+    });
+}
+
+function renderPromptPresets(presets) {
+  var host = $('prompt-presets');
+  host.replaceChildren();
+  presets.forEach(function (p) {
+    var lbl = el('label', null, 'switch');
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = !!p.enabled;
+    cb.onchange = function () {
+      var map = {};
+      map[p.id] = cb.checked;
+      postSettings({ prompt_presets: map }, 'prompt-msg', '已更新，下次会话生效');
+    };
+    lbl.appendChild(cb);
+    lbl.appendChild(el('span', '', 'track'));
+    var txt = el('span', null, 'switch-text');
+    txt.appendChild(el('span', p.title, 'switch-title'));
+    txt.appendChild(el('span', p.description, 'switch-desc'));
+    lbl.appendChild(txt);
+    host.appendChild(lbl);
+  });
+}
+
+function postSettings(body, toastId, okMsg) {
+  fetch('/ui/api/settings', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify(body) })
+    .then(function (r) { return r.json(); })
+    .then(function (res) {
+      if (res.ok) {
+        if (toastId) { toast(toastId, okMsg || '已保存', true); }
+        if (res.state) { render(res.state); }
+      } else if (toastId) {
+        toast(toastId, res.error || '保存失败', false);
+      }
+    });
+}
+
+function renderTools(list) {
   var writable = list.filter(function (t) { return t.destructive; });
   var readonly = list.filter(function (t) { return !t.destructive; });
-  $('tools-summary').textContent = writable.length + ' configurable · ' + readonly.length + ' read-only';
+  $('tools-summary').textContent = writable.length + ' 个可配置确认卡 · ' + readonly.length + ' 个只读';
 
   var wb = $('tools-writable').querySelector('tbody');
   wb.replaceChildren();
   writable.forEach(function (t) {
     var tr = el('tr');
     tr.appendChild(el('td', t.name, 't-name'));
-    var hints = el('td'); hints.appendChild(pillHints(t)); tr.appendChild(hints);
-    var cardCell = el('td');
-    var lab = el('label', null, 'switch');
+    var htd = el('td'); htd.appendChild(pillHints(t)); tr.appendChild(htd);
+    var ctd = el('td');
+    var sw = el('label', null, 'switch');
     var cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = !!t.card;
-    cb.onchange = saveCards;
-    cb.dataset.tool = t.name;
-    lab.appendChild(cb);
-    lab.appendChild(el('span', null, 'track'));
-    cardCell.appendChild(lab);
-    tr.appendChild(cardCell);
-    tr.appendChild(el('td', t.description || '', 't-purpose'));
+    cb.onchange = function () {
+      var cards = [];
+      writable.forEach(function (x) {
+        var on = (x.name === t.name) ? cb.checked : x.card;
+        if (on) { cards.push(x.name); }
+      });
+      postSettings({ approval_cards: cards });
+    };
+    sw.appendChild(cb); sw.appendChild(el('span', '', 'track'));
+    ctd.appendChild(sw);
+    tr.appendChild(ctd);
+    tr.appendChild(el('td', t.description, 't-purpose'));
     wb.appendChild(tr);
   });
 
@@ -421,54 +1042,37 @@ function render(s) {
   readonly.forEach(function (t) {
     var tr = el('tr');
     tr.appendChild(el('td', t.name, 't-name'));
-    var hints = el('td'); hints.appendChild(pillHints(t)); tr.appendChild(hints);
-    tr.appendChild(el('td', t.description || '', 't-purpose'));
+    var htd = el('td'); htd.appendChild(pillHints(t)); tr.appendChild(htd);
+    tr.appendChild(el('td', t.description, 't-purpose'));
     rb.appendChild(tr);
   });
-
-  renderJobs(s.jobs || []);
 }
 
-function renderWorkspaces(rows) {
-  var body = $('workspaces').querySelector('tbody');
-  body.replaceChildren();
-  rows.forEach(function (w) {
-    var tr = el('tr');
-    tr.appendChild(el('td', w.name));
-    tr.appendChild(el('td', w.path));
-    var act = el('td', null, 'col-actions');
-    var btn = el('button', 'Remove', 'btn btn-sm btn-danger');
-    btn.onclick = function () { wsAction('remove', { name: w.name }); };
-    act.appendChild(btn);
-    tr.appendChild(act);
-    body.appendChild(tr);
-  });
-}
-
-function renderJobs(rows) {
+function renderJobs(list) {
   var body = $('jobs').querySelector('tbody');
   body.replaceChildren();
-  if (!rows.length) {
+  if (!list.length) {
     var tr = el('tr');
-    var td = el('td', 'No jobs yet.', 'muted');
+    var td = el('td', '暂无后台任务', 'muted');
     td.colSpan = 6;
     tr.appendChild(td);
     body.appendChild(tr);
     return;
   }
-  rows.forEach(function (j) {
+  list.forEach(function (j) {
     var tr = el('tr');
     tr.appendChild(el('td', j.id, 't-name'));
-    var st = el('td');
-    st.appendChild(el('span', j.status, 'pill ' + (j.status === 'running' ? 'pill-open' : (j.status === 'succeeded' ? 'pill-ro' : 'pill-dest'))));
-    tr.appendChild(st);
+    tr.appendChild(el('td', j.status));
     tr.appendChild(el('td', j.exit_code === undefined || j.exit_code === null ? '—' : String(j.exit_code)));
-    tr.appendChild(el('td', j.started_at, 'muted'));
-    tr.appendChild(el('td', j.command || '', 't-purpose'));
+    tr.appendChild(el('td', j.started_at));
+    var ctd = el('td'); ctd.appendChild(el('code', j.command)); tr.appendChild(ctd);
     var act = el('td', null, 'col-actions');
     if (j.status === 'running') {
-      var btn = el('button', 'Cancel', 'btn btn-sm btn-danger');
-      btn.onclick = function () { cancelJob(j.id); };
+      var btn = el('button', '停止', 'btn btn-danger btn-sm');
+      btn.onclick = function () {
+        fetch('/ui/api/jobs/cancel', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ id: j.id }) })
+          .then(function () { refresh(); });
+      };
       act.appendChild(btn);
     }
     tr.appendChild(act);
@@ -476,152 +1080,114 @@ function renderJobs(rows) {
   });
 }
 
-async function refresh() {
-  try {
-    var r = await fetch('/ui/api/state', { cache: 'no-store' });
-    render(await r.json());
-  } catch (e) {
-    $('dot').className = 'dot down';
-    $('hero-sub').textContent = 'Cannot reach the server';
-  }
+function refresh() {
+  fetch('/ui/api/state')
+    .then(function (r) { return r.json(); })
+    .then(render)
+    .catch(function () { $('dot').className = 'dot down'; $('sidebar-status').textContent = '连接中断'; });
 }
 
-async function post(url, body) {
-  var r = await fetch(url, {
-    method: 'POST',
-    headers: UI_HEADERS,
-    body: body === undefined ? undefined : JSON.stringify(body)
-  });
-  return r.json();
+function copyEndpoint() {
+  fetch('/ui/api/endpoint')
+    .then(function (r) { return r.json(); })
+    .then(function (ep) {
+      var url = ep.public || ep.local || '';
+      if (!url) { return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(function () {
+          var b = $('btn-copy');
+          b.textContent = '已复制';
+          setTimeout(function () { b.textContent = '复制 MCP 地址'; }, 1500);
+        });
+      } else {
+        prompt('MCP URL:', url);
+      }
+    });
 }
 
-async function saveCards() {
-  var names = [];
-  document.querySelectorAll('#tools-writable input[type=checkbox]').forEach(function (cb) {
-    if (cb.checked && cb.dataset.tool) { names.push(cb.dataset.tool); }
-  });
-  var j = await post('/ui/api/settings', { approval_cards: names });
-  toast('ws-msg', j.ok ? ('Allow cards: ' + (names.join(', ') || 'none')) : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.state) { render(j.state); }
+function rotateKey() {
+  if (!confirm('确认重置密钥？重置后现有客户端会立即断连，需要重新配置 MCP 地址。')) { return; }
+  fetch('/ui/api/key/rotate', { method: 'POST', headers: UI_HEADERS })
+    .then(function (r) { return r.json(); })
+    .then(function (res) { if (res.state) { render(res.state); } });
 }
 
-async function saveToggle(key, value, msgId) {
-  var j = await post('/ui/api/settings', (function () { var o = {}; o[key] = value; return o; })());
-  toast(msgId || 'ws-msg', j.ok ? 'saved' : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.state) { render(j.state); }
-}
-
-async function wsAction(action, payload) {
-  var j = await post('/ui/api/workspaces/' + action, payload);
-  toast('ws-msg', j.ok ? (action === 'add' ? ('added ' + j.added.name) : 'removed') : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.ok) { $('ws-name').value = ''; $('ws-path').value = ''; }
-  await refresh();
-}
-
-async function cancelJob(id) {
-  var j = await post('/ui/api/jobs/cancel', { id: id });
-  toast('jobs-msg', j.ok ? j.message : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.jobs) { renderJobs(j.jobs); }
-}
-
-async function cancelAll() {
-  var j = await post('/ui/api/jobs/cancel-all');
-  toast('jobs-msg', j.ok ? j.message : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.jobs) { renderJobs(j.jobs); }
-}
-
-async function toggleFunnel(on) {
-  var j = await post('/ui/api/tunnel/' + (on ? 'enable' : 'disable'));
-  if (j.ok) {
-    toast('ws-msg', on ? 'public access enabled' : 'public access disabled', true);
-    await refresh();
-  } else {
-    $('funnel-toggle').checked = !on;
-    toast('ws-msg', 'error: ' + (j.error || 'unknown'), false);
-  }
-}
-
-async function rotateKey() {
-  var ok = window.confirm('Every client using the current URL stops working immediately, ' +
-    'including any Gemini custom app already registered with it.\r\n\r\nIssue a new key?');
-  if (!ok) { return; }
-  var j = await post('/ui/api/key/rotate');
-  if (j.ok) {
-    toast('ws-msg', 'new key issued — copy the URL again', true);
-    await refresh();
-  } else {
-    toast('ws-msg', 'error: ' + (j.error || 'unknown'), false);
-  }
-}
-
-async function copyEndpoint() {
-  var btn = $('btn-copy');
-  try {
-    var r = await fetch('/ui/api/endpoint', { cache: 'no-store' });
-    var j = await r.json();
-    var url = j.public || j.local;
-    await navigator.clipboard.writeText(url);
-    btn.textContent = 'Copied';
-    setTimeout(function () { btn.textContent = 'Copy MCP URL'; }, 1600);
-  } catch (e) {
-    btn.textContent = 'Copy failed';
-    setTimeout(function () { btn.textContent = 'Copy MCP URL'; }, 1600);
-  }
-}
-
-function renderPromptPresets(list) {
-  var box = $('prompt-presets');
-  if (!box) { return; }
-  box.replaceChildren();
-  list.forEach(function (p) {
-    var lab = el('label', null, 'switch');
-    var cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = !!p.enabled;
-    cb.onchange = function () { savePromptPreset(p.id, cb.checked); };
-    lab.appendChild(cb);
-    lab.appendChild(el('span', null, 'track'));
-    var txt = el('span', null, 'switch-text');
-    txt.appendChild(el('span', p.title, 'switch-title'));
-    txt.appendChild(el('span', p.description, 'switch-desc'));
-    lab.appendChild(txt);
-    box.appendChild(lab);
-  });
-}
-
-async function savePromptPreset(id, on) {
-  var payload = {};
-  payload[id] = !!on;
-  var j = await post('/ui/api/settings', { prompt_presets: payload });
-  toast('prompt-msg', j.ok ? 'saved' : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.state) { render(j.state); }
-}
-
-async function saveCustomPrompt(text) {
-  var j = await post('/ui/api/settings', { custom_prompt: text });
-  if (j.ok) { window._customPromptDirty = false; }
-  toast('prompt-msg', j.ok ? 'custom prompt saved' : ('error: ' + (j.error || 'unknown')), j.ok);
-  if (j.state) { render(j.state); }
-}
-
-$('funnel-toggle').onchange = function (e) { toggleFunnel(e.target.checked); };
-$('opt-redact').onchange = function (e) { saveToggle('redact_output', e.target.checked); };
-$('opt-custom-prompt').oninput = function () { window._customPromptDirty = true; };
-$('btn-save-prompt').onclick = function () { saveCustomPrompt($('opt-custom-prompt').value); };
-$('btn-clear-prompt').onclick = function () {
-  $('opt-custom-prompt').value = '';
-  saveCustomPrompt('');
+// ---- Wire events ----
+document.querySelectorAll('.nav-item').forEach(function (b) {
+  b.onclick = function () { switchView(b.getAttribute('data-view')); };
+});
+$('funnel-toggle').onchange = function () {
+  var enable = $('funnel-toggle').checked;
+  $('funnel-toggle').disabled = true;
+  fetch('/ui/api/tunnel/' + (enable ? 'enable' : 'disable'), { method: 'POST', headers: UI_HEADERS })
+    .then(function (r) { return r.json(); })
+    .then(function (res) { if (res.state) { render(res.state); } })
+    .finally(function () { $('funnel-toggle').disabled = false; });
 };
+$('btn-copy').onclick = copyEndpoint;
+$('btn-rotate').onclick = rotateKey;
+$('btn-theme').onclick = cycleTheme;
+$('btn-magpie-refresh').onclick = function () { loadMagpieModels(true); };
+$('btn-profile-new').onclick = function () { openProfileModal(null); };
+$('pm-close').onclick = closeProfileModal;
+$('pm-cancel').onclick = closeProfileModal;
+$('pm-delete').onclick = function () { if (editingProfileName) { deleteProfile(editingProfileName); } };
+$('pm-save').onclick = function () {
+  var cmd = $('pm-command').value.split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean);
+  var tags = $('pm-tags').value.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+  saveProfile({
+    name: $('pm-name').value.trim(),
+    backend: $('pm-backend').value.trim(),
+    model: $('pm-model').value.trim(),
+    command: cmd,
+    tags: tags,
+    description: $('pm-desc').value.trim()
+  }, function (ok) { if (ok) { closeProfileModal(); } });
+};
+$('popover-search').oninput = function () { renderPopoverList($('popover-search').value); };
+$('popover-custom-apply').onclick = function () {
+  var v = $('popover-custom').value.trim();
+  if (!v || !popoverProfile) { return; }
+  var target = popoverProfile.name;
+  closeModelPopover();
+  saveProfile({ name: target, model: v }, function () {});
+};
+document.addEventListener('click', function (ev) {
+  var pop = $('model-popover');
+  if (pop.classList.contains('open') && !pop.contains(ev.target)) {
+    closeModelPopover();
+  }
+});
+$('btn-ws-pick').onclick = pickWorkspaceFolder;
 $('btn-ws-add').onclick = function () {
   wsAction('add', { name: $('ws-name').value.trim(), path: $('ws-path').value.trim() });
 };
-$('btn-cancel-all').onclick = cancelAll;
-$('btn-theme').onclick = cycleTheme;
-$('btn-copy').onclick = copyEndpoint;
-$('btn-rotate').onclick = rotateKey;
+$('opt-redact').onchange = function () {
+  postSettings({ redact_output: $('opt-redact').checked });
+};
+$('opt-custom-prompt').oninput = function () { window._customPromptDirty = true; };
+$('btn-save-prompt').onclick = function () {
+  window._customPromptDirty = false;
+  postSettings({ custom_prompt: $('opt-custom-prompt').value }, 'prompt-msg', '已保存，下次会话生效');
+};
+$('btn-clear-prompt').onclick = function () {
+  window._customPromptDirty = false;
+  $('opt-custom-prompt').value = '';
+  postSettings({ custom_prompt: '' }, 'prompt-msg', '已清空');
+};
+$('btn-cancel-all').onclick = function () {
+  fetch('/ui/api/jobs/cancel-all', { method: 'POST', headers: UI_HEADERS })
+    .then(function (r) { return r.json(); })
+    .then(function (res) { toast('jobs-msg', res.message || '已停止', true); refresh(); });
+};
 
 applyTheme(currentTheme());
+try {
+  var savedView = localStorage.getItem('ui-view');
+  if (savedView && VIEW_META[savedView]) { switchView(savedView); }
+} catch (e) {}
 refresh();
+loadMagpieModels(false);
 setInterval(refresh, 5000);
 </script>
 </body>

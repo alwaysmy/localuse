@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,21 +20,35 @@ type profile struct {
 	Description string   `json:"description"`
 	Tags        []string `json:"tags"`
 	Command     []string `json:"command"` // argv template; {model} and {prompt} are substituted
+	Enabled     *bool    `json:"enabled,omitempty"`
 }
 
-// profileStore holds all configured profiles.
+func (p *profile) isEnabled() bool {
+	if p == nil || p.Enabled == nil {
+		return true
+	}
+	return *p.Enabled
+}
+
+// profileStore holds all configured profiles and persists edits atomically.
 type profileStore struct {
+	mu       sync.RWMutex
+	path     string
 	profiles map[string]*profile
 	order    []string // preserve insertion order for list_models
 }
 
-// loadProfiles reads and validates the profiles JSON file. Returns nil if the
-// file does not exist (feature disabled).
+// loadProfiles reads and validates the profiles JSON file. If the file does not
+// exist, returns an empty store bound to path so the UI can create profiles.
 func loadProfiles(path string) (*profileStore, error) {
+	store := &profileStore{
+		path:     path,
+		profiles: make(map[string]*profile),
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil // feature disabled
+			return store, nil
 		}
 		return nil, fmt.Errorf("read profiles: %w", err)
 	}
@@ -42,19 +58,94 @@ func loadProfiles(path string) (*profileStore, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse profiles: %w", err)
 	}
-	store := &profileStore{profiles: make(map[string]*profile, len(doc.Profiles))}
 	for i := range doc.Profiles {
-		p := &doc.Profiles[i]
-		if err := validateProfile(p); err != nil {
+		p := doc.Profiles[i]
+		if err := validateProfile(&p); err != nil {
 			return nil, fmt.Errorf("profile[%d]: %w", i, err)
 		}
 		if _, dup := store.profiles[p.Name]; dup {
 			return nil, fmt.Errorf("duplicate profile name %q", p.Name)
 		}
-		store.profiles[p.Name] = p
+		cp := p
+		store.profiles[p.Name] = &cp
 		store.order = append(store.order, p.Name)
 	}
 	return store, nil
+}
+
+func (ps *profileStore) upsert(p profile) error {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Backend = strings.TrimSpace(p.Backend)
+	p.Model = strings.TrimSpace(p.Model)
+	p.Description = strings.TrimSpace(p.Description)
+	if err := validateProfile(&p); err != nil {
+		return err
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.profiles == nil {
+		ps.profiles = make(map[string]*profile)
+	}
+	if _, exists := ps.profiles[p.Name]; !exists {
+		ps.order = append(ps.order, p.Name)
+	}
+	cp := p
+	ps.profiles[p.Name] = &cp
+	return ps.saveLocked()
+}
+
+func (ps *profileStore) remove(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("name is required")
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if _, exists := ps.profiles[name]; !exists {
+		return fmt.Errorf("unknown profile %q", name)
+	}
+	delete(ps.profiles, name)
+	next := make([]string, 0, len(ps.order))
+	for _, n := range ps.order {
+		if n != name {
+			next = append(next, n)
+		}
+	}
+	ps.order = next
+	return ps.saveLocked()
+}
+
+func (ps *profileStore) saveLocked() error {
+	if strings.TrimSpace(ps.path) == "" {
+		return nil
+	}
+	doc := struct {
+		Profiles []profile `json:"profiles"`
+	}{
+		Profiles: make([]profile, 0, len(ps.order)),
+	}
+	for _, name := range ps.order {
+		if p, ok := ps.profiles[name]; ok {
+			doc.Profiles = append(doc.Profiles, *p)
+		}
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal profiles: %w", err)
+	}
+	data = append(data, '\n')
+	if dir := filepath.Dir(ps.path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	tmp := ps.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return fmt.Errorf("write profiles tmp: %w", err)
+	}
+	if err := os.Rename(tmp, ps.path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace profiles: %w", err)
+	}
+	return nil
 }
 
 func validateProfile(p *profile) error {
@@ -93,9 +184,15 @@ func extractPlaceholders(s string) []string {
 	return out
 }
 
-// BuildArgv substitutes {model} and {prompt} in the command template. If
-// {prompt} is absent, the prompt is appended as the last argument.
+// BuildArgv substitutes {model} (using p.Model) and {prompt} in the command template.
 func (p *profile) BuildArgv(prompt string) ([]string, error) {
+	return p.BuildArgvWithModel(prompt, "")
+}
+
+// BuildArgvWithModel substitutes {model} (using modelOverride when non-empty,
+// otherwise p.Model) and {prompt} in the command template. If {prompt} is
+// absent, the prompt is appended as the last argument.
+func (p *profile) BuildArgvWithModel(prompt, modelOverride string) ([]string, error) {
 	// Windows .cmd/.ps1 shims (such as pi.cmd / pi.ps1) truncate command-line
 	// arguments at raw CR/LF bytes. Collapse newlines so multi-line prompts
 	// reach the backend intact.
@@ -104,10 +201,14 @@ func (p *profile) BuildArgv(prompt string) ([]string, error) {
 		prompt = strings.ReplaceAll(prompt, "\r", "\n")
 		prompt = strings.Join(strings.Split(prompt, "\n"), " ")
 	}
+	effModel := strings.TrimSpace(modelOverride)
+	if effModel == "" {
+		effModel = p.Model
+	}
 	argv := make([]string, 0, len(p.Command)+1)
 	hasPrompt := false
 	for _, arg := range p.Command {
-		sub := strings.ReplaceAll(arg, "{model}", p.Model)
+		sub := strings.ReplaceAll(arg, "{model}", effModel)
 		if strings.Contains(sub, "{prompt}") {
 			sub = strings.ReplaceAll(sub, "{prompt}", prompt)
 			hasPrompt = true
@@ -125,8 +226,14 @@ func (s *server) profileByName(name string) (*profile, bool) {
 	if s.profiles == nil {
 		return nil, false
 	}
+	s.profiles.mu.RLock()
+	defer s.profiles.mu.RUnlock()
 	p, ok := s.profiles.profiles[name]
-	return p, ok
+	if !ok {
+		return nil, false
+	}
+	cp := *p
+	return &cp, true
 }
 
 // profileList returns all profiles in insertion order.
@@ -134,9 +241,14 @@ func (s *server) profileList() []*profile {
 	if s.profiles == nil {
 		return nil
 	}
+	s.profiles.mu.RLock()
+	defer s.profiles.mu.RUnlock()
 	out := make([]*profile, 0, len(s.profiles.order))
 	for _, name := range s.profiles.order {
-		out = append(out, s.profiles.profiles[name])
+		if p, ok := s.profiles.profiles[name]; ok {
+			cp := *p
+			out = append(out, &cp)
+		}
 	}
 	return out
 }

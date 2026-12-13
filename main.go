@@ -55,6 +55,7 @@ type config struct {
 	localPort      int
 	shell          string
 	profilesPath   string
+	magpieURL      string
 }
 
 type server struct {
@@ -70,6 +71,7 @@ type server struct {
 	guard         *commandGuard
 	shell         string
 	everything    *everythingClient
+	magpie        *magpieClient
 	workspaces    *workspaceStore
 	settings      *runtimeSettings
 	profiles      *profileStore
@@ -103,6 +105,7 @@ func main() {
 	flag.StringVar(&cfg.profilesPath, "profiles", "profiles.json", "path to profiles.json (missing file = feature disabled)")
 	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
 	flag.StringVar(&cfg.everythingURL, "everything-url", "http://127.0.0.1:23333", "Everything HTTP server used by find_files; empty disables the tool")
+	flag.StringVar(&cfg.magpieURL, "magpie-url", defaultMagpieURL, "Magpie gateway base URL for dynamic model discovery; empty disables")
 	flag.StringVar(&cfg.workspacesFile, "workspaces", "workspaces.json", "workspace list persisted here (missing file = use -root entries)")
 	flag.StringVar(&cfg.cardTools, "card-tools", "", "comma-separated tools that should show a client Allow/Deny card, or * for all (default none)")
 	flag.BoolVar(&cfg.heredocHint, "heredoc-hint", true, "tell the model to write files instead of using heredocs")
@@ -218,6 +221,7 @@ func main() {
 		guard:      newCommandGuard(denyPatterns, !noDefaultDeny),
 		shell:      cfg.shell,
 		everything: newEverythingClient(cfg.everythingURL),
+		magpie:     newMagpieClient(cfg.magpieURL),
 		workspaces: workspaces,
 		settings:   settings,
 		profiles:   profiles,
