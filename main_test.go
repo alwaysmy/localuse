@@ -984,7 +984,7 @@ func TestRedactTextMasksCredentials(t *testing.T) {
 		"key=sk-abcdefghijklmnopqrstuvwxyz0123": "sk-",
 		"AKIAABCDEFGHIJKLMNOP":                  "AKIA",
 		"token: abcdefgh1234":                   "abcdefgh1234",
-		"password = hunter2":                    "hunter2",
+		"password = hunter2pass":                "hunter2pass",
 		"postgres://user:pass@host:5432/db":     "user:pass",
 	}
 	for input, secret := range cases {
@@ -1165,5 +1165,57 @@ func TestIconsAreShipped(t *testing.T) {
 	count := int(raw[4]) | int(raw[5])<<8
 	if count < 5 {
 		t.Fatalf("expected several sizes in the .ico, got %d", count)
+	}
+}
+
+func TestRedactPreservesJSONStructure(t *testing.T) {
+	cases := []struct{ in, want string }{
+		// key name, operator and both quotes survive
+		{`config: password = "s3cr3tvalue"`, `config: password = "[REDACTED]"`},
+		{`{"output":"api_key=abcdefgh1234","ok":true}`, `{"output":"api_key=[REDACTED]","ok":true}`},
+		{`{"line":"password=\"hunter2xyz\""}`, `{"line":"password=\"[REDACTED]\""}`},
+		{`export DB_PASSWORD=hunter2xyz`, `export DB_PASSWORD=[REDACTED]`},
+		{`token: abcdefgh12345678, other: 1`, `token: [REDACTED], other: 1`},
+	}
+	for _, c := range cases {
+		got, changed := redactText(c.in, "")
+		if !changed {
+			t.Fatalf("%q was not redacted", c.in)
+		}
+		if got != c.want {
+			t.Fatalf("structure broken:\n in   %s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestRedactLeavesNonSecretsAlone(t *testing.T) {
+	// Short values, identifiers and prose must not be masked: over-matching was
+	// the reason redaction was switched off by default.
+	keep := []string{
+		`"token": null`,
+		`// refresh the token before it expires`,
+		`{"password_policy":"min 12 chars"}`,
+		`func refreshToken() error { return nil }`,
+		`access_token_expires_at: 2026-08-30T11:44:31Z`,
+		`const tokenKey = "user-token-header"`,
+		`"secretName": "my-app-secret"`,
+	}
+	for _, in := range keep {
+		if got, changed := redactText(in, ""); changed {
+			t.Fatalf("%q should not be redacted, got %q", in, got)
+		}
+	}
+}
+
+func TestRedactOutputDefaultsOff(t *testing.T) {
+	// The default must be off: masking is a safety net, not the normal path,
+	// and an always-on filter cost us readable tool output.
+	file := filepath.Join(t.TempDir(), "s.json")
+	rs, err := loadSettings(file, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.redactEnabled() {
+		t.Fatal("redaction should default to off")
 	}
 }

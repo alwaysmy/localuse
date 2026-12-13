@@ -57,27 +57,27 @@ type config struct {
 }
 
 type server struct {
-	roots       []string
-	keyMu       sync.RWMutex
-	key         string
-	keyPath     string
-	auditPath   string
-	maxBody     int64
-	audit       *auditLog
-	jobs        *jobManager
-	guard       *commandGuard
-	shell       string
-	everything  *everythingClient
-	workspaces  *workspaceStore
-	settings    *runtimeSettings
-	profiles    *profileStore
-	patchMu     sync.Mutex
-	started     time.Time
-	tools       []*toolSpec
-	toolsByName map[string]*toolSpec
-	ui          *localUI
-	blobs       *blobStore
-	publicMu    sync.RWMutex
+	roots         []string
+	keyMu         sync.RWMutex
+	key           string
+	keyPath       string
+	auditPath     string
+	maxBody       int64
+	audit         *auditLog
+	jobs          *jobManager
+	guard         *commandGuard
+	shell         string
+	everything    *everythingClient
+	workspaces    *workspaceStore
+	settings      *runtimeSettings
+	profiles      *profileStore
+	patchMu       sync.Mutex
+	started       time.Time
+	tools         []*toolSpec
+	toolsByName   map[string]*toolSpec
+	ui            *localUI
+	blobs         *blobStore
+	publicMu      sync.RWMutex
 	lastPublicURL string
 }
 
@@ -103,7 +103,7 @@ func main() {
 	flag.StringVar(&cfg.workspacesFile, "workspaces", "workspaces.json", "workspace list persisted here (missing file = use -root entries)")
 	flag.StringVar(&cfg.cardTools, "card-tools", "", "comma-separated tools that should show a client Allow/Deny card, or * for all (default none)")
 	flag.BoolVar(&cfg.heredocHint, "heredoc-hint", true, "tell the model to write files instead of using heredocs")
-	flag.BoolVar(&cfg.redactOutput, "redact-output", true, "mask credential-shaped strings in tool results before they leave the machine")
+	flag.BoolVar(&cfg.redactOutput, "redact-output", false, "mask credential-shaped strings in tool results before they leave the machine (off by default; enable it in /ui when you need it)")
 	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
 	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit)")
 	flag.Parse()

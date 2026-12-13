@@ -24,8 +24,11 @@ const uiPageHTML = `<!doctype html>
     --shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);
     --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
   }
+  /* Dark tokens are applied twice: by the media query when the operator has no
+     explicit choice, and by data-theme="dark" when they picked dark themselves.
+     data-theme="light" opts out of the media query entirely. */
   @media (prefers-color-scheme: dark){
-    :root{
+    :root:not([data-theme="light"]){
       --bg:#0f1117; --surface:#171a21; --surface-2:#1b1f27; --well:#12151b;
       --line:#262b35; --line-strong:#39404c;
       --fg:#e7eaf0; --fg-muted:#9aa4b2; --fg-faint:#6d7684;
@@ -35,6 +38,16 @@ const uiPageHTML = `<!doctype html>
       --warn:#e0a252; --warn-soft:#2a2115;
       --shadow:none;
     }
+  }
+  :root[data-theme="dark"]{
+      --bg:#0f1117; --surface:#171a21; --surface-2:#1b1f27; --well:#12151b;
+      --line:#262b35; --line-strong:#39404c;
+      --fg:#e7eaf0; --fg-muted:#9aa4b2; --fg-faint:#6d7684;
+      --accent:#3b82f6; --accent-hover:#5b96f7; --accent-fg:#0b1220; --accent-soft:#16243a;
+      --danger:#f0705f; --danger-soft:#2c1a19;
+      --ok:#4ade80; --ok-soft:#13261a; --ok-line:#245536;
+      --warn:#e0a252; --warn-soft:#2a2115;
+      --shadow:none;
   }
   *{box-sizing:border-box}
   html,body{background:var(--bg);color:var(--fg)}
@@ -106,6 +119,7 @@ const uiPageHTML = `<!doctype html>
   .btn-primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
   .btn-danger{background:var(--danger-soft);border-color:transparent;color:var(--danger)}
   .btn-danger:hover{background:var(--danger);color:#fff}
+  .btn-icon{min-width:56px;text-align:center;font-variant-numeric:tabular-nums}
   .btn:disabled{opacity:.45;cursor:default}
   .btn:disabled:hover{background:var(--surface)}
 
@@ -172,6 +186,7 @@ const uiPageHTML = `<!doctype html>
       </label>
       <button class="btn" id="btn-copy">Copy MCP URL</button>
       <button class="btn btn-danger" id="btn-rotate" title="Invalidate the current URL for every client">Reset key</button>
+      <button class="btn btn-icon" id="btn-theme" title="Theme: auto" aria-label="Theme">Auto</button>
     </div>
   </header>
 
@@ -256,10 +271,41 @@ const uiPageHTML = `<!doctype html>
 </div>
 
 <script>
+// Pick the saved theme before the first paint; otherwise a dark-mode machine
+// flashes dark, then repaints light once the toggle's state loads.
+(function () {
+  try {
+    var t = localStorage.getItem('ui-theme');
+    if (t === 'light' || t === 'dark') { document.documentElement.dataset.theme = t; }
+  } catch (e) {}
+})();
 var $ = function (id) { return document.getElementById(id); };
 var UI_HEADERS = { 'Content-Type': 'application/json', 'X-Local-UI': '1' };
 var lastState = null;
 
+var THEMES = ['auto', 'light', 'dark'];
+function currentTheme() {
+  try {
+    var t = localStorage.getItem('ui-theme');
+    return (t === 'light' || t === 'dark') ? t : 'auto';
+  } catch (e) { return 'auto'; }
+}
+function applyTheme(t) {
+  if (t === 'auto') {
+    delete document.documentElement.dataset.theme;
+    try { localStorage.removeItem('ui-theme'); } catch (e) {}
+  } else {
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem('ui-theme', t); } catch (e) {}
+  }
+  var btn = $('btn-theme');
+  btn.textContent = t === 'auto' ? 'Auto' : (t === 'light' ? 'Light' : 'Dark');
+  btn.title = 'Theme: ' + t + ' (click to change)';
+}
+function cycleTheme() {
+  var i = THEMES.indexOf(currentTheme());
+  applyTheme(THEMES[(i + 1) % THEMES.length]);
+}
 function el(tag, text, cls) {
   var n = document.createElement(tag);
   if (text !== undefined && text !== null) { n.textContent = String(text); }
@@ -484,9 +530,7 @@ async function toggleFunnel(on) {
 
 async function rotateKey() {
   var ok = window.confirm('Every client using the current URL stops working immediately, ' +
-    'including any Gemini custom app already registered with it.
-
-Issue a new key?');
+    'including any Gemini custom app already registered with it.\r\n\r\nIssue a new key?');
   if (!ok) { return; }
   var j = await post('/ui/api/key/rotate');
   if (j.ok) {
@@ -519,9 +563,11 @@ $('btn-ws-add').onclick = function () {
   wsAction('add', { name: $('ws-name').value.trim(), path: $('ws-path').value.trim() });
 };
 $('btn-cancel-all').onclick = cancelAll;
+$('btn-theme').onclick = cycleTheme;
 $('btn-copy').onclick = copyEndpoint;
 $('btn-rotate').onclick = rotateKey;
 
+applyTheme(currentTheme());
 refresh();
 setInterval(refresh, 5000);
 </script>

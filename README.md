@@ -43,10 +43,11 @@ Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md)
   `.reg` exports) are converted, and stray NUL bytes in a log are replaced with `^@`
   instead of rejecting the file. Genuine binaries are refused with their first 16
   bytes so the model knows to use a shell tool instead.
-- **Tool output is redacted by default**: API keys, tokens, PEM private key blocks and
-  connection strings are replaced with `[REDACTED]` and a note is appended.
-  `apply_patch` already refuses to write `[REDACTED]` back to disk, so the loop is
-  closed. Turn it off from `/ui` when you need raw bytes.
+- **Credential masking is available but off by default.** Turn it on in `/ui`
+  when a result may carry secrets; API keys, tokens, PEM blocks and connection
+  strings are then replaced with `[REDACTED]`. The rules capture only the value,
+  so key names, operators and quotes survive and the output stays valid JSON.
+  `apply_patch` already refuses to write a *new* `[REDACTED]` back to disk.
 
 ## Tools (14, or 13 without Everything)
 
@@ -165,8 +166,9 @@ and will not work unmodified.
   never ask for confirmation.
 - Buttons carry intent: primary blue for Add/Enable, red-tinted for Remove/Cancel/Stop
   all, neutral for refresh. Switches, not checkboxes, for every boolean.
-- Light and dark palettes are both defined via CSS custom properties and follow
-  `prefers-color-scheme`.
+- Light and dark palettes are both defined via CSS custom properties; the console
+  follows `prefers-color-scheme` until you use the **Auto / Light / Dark** button,
+  which remembers your choice in `localStorage`.
 
 ## Tray icon
 

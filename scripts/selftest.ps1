@@ -411,12 +411,24 @@ try {
             Assert ($r.result.content[0].text -notmatch "command_denied") "$cmd was wrongly denied"
         }
     }
-    Check "tool output redacts credential-shaped strings" {
-        Set-Content -Path (Join-Path $ws "fake-secret.txt") -Value 'api_key = sk-abcdefghijklmnopqrstuvwxyz012345' -NoNewline
+    Check "redaction is off by default and safe when enabled" {
+        Set-Content -Path (Join-Path $ws "fake-secret.txt") -Value 'api_key = "sk-abcdefghijklmnopqrstuvwxyz012345"' -NoNewline
+
+        # default: the value must reach the model unchanged
         $t = Call "read_files" @{ files = @(@{ path = "fake-secret.txt" }) } 72
-        Assert ($t -notmatch "sk-abcdefghijklmnopqrstuvwxyz012345") "secret leaked to the model"
-        Assert ($t -match "REDACTED") "no redaction placeholder"
-        Assert ($t -match "redacted from this result") "no note explaining the redaction"
+        Assert ($t -match "sk-abcdefghijklmnopqrstuvwxyz012345") "redaction should be off by default"
+
+        # enabled: value masked, key name and both quotes preserved
+        $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"redact_output":true}')) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
+        $masked = Call "read_files" @{ files = @(@{ path = "fake-secret.txt" }) } 73
+        Assert ($masked -notmatch "sk-abcdefghijklmnopqrstuvwxyz012345") "secret leaked while redaction was on"
+        Assert ($masked -match 'api_key = "\[REDACTED\]"') "redaction broke the key name or quotes: $masked"
+
+        $null = Invoke-RestMethod -Uri "$base/ui/api/settings" -Method Post `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes('{"redact_output":false}')) `
+            -ContentType "application/json" -Headers @{ "X-Local-UI" = "1" } -TimeoutSec 10 -NoProxy
     }
     Check "jobs can be cancelled from the console" {
         $start = Call "job_start" @{ command = 'Start-Sleep -Seconds 90' } 80
