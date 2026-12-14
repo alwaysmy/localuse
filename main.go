@@ -113,8 +113,11 @@ func main() {
 	flag.BoolVar(&cfg.heredocHint, "heredoc-hint", true, "tell the model to write files instead of using heredocs")
 	flag.BoolVar(&cfg.redactOutput, "redact-output", false, "mask credential-shaped strings in tool results before they leave the machine (off by default; enable it in /ui when you need it)")
 	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
-	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit)")
+	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit; auto-enabled when launched with no arguments)")
 	flag.Parse()
+	if len(os.Args) == 1 {
+		cfg.tray = true
+	}
 	enablePerMonitorDPI()
 
 	if cfg.logFile != "" {

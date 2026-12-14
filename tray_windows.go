@@ -125,11 +125,13 @@ type msgStruct struct {
 }
 
 var (
-	trayOnce    sync.Once
-	trayMutex   sync.Mutex
-	trayAppRef  *trayApp
-	trayHWND    uintptr
-	trayWndProc = syscall.NewCallback(trayWindowProc)
+	trayOnce                   sync.Once
+	trayMutex                  sync.Mutex
+	trayAppRef                 *trayApp
+	trayHWND                   uintptr
+	wmTaskbarCreated           uintptr
+	procRegisterWindowMessageW = user32.NewProc("RegisterWindowMessageW")
+	trayWndProc                = syscall.NewCallback(trayWindowProc)
 )
 
 type trayApp struct {
@@ -155,6 +157,12 @@ func runTray(s *server, consoleURL string) {
 	defer runtime.UnlockOSThread()
 
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
+	if tcName, tcErr := syscall.UTF16PtrFromString("TaskbarCreated"); tcErr == nil {
+		msgID, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tcName)))
+		trayMutex.Lock()
+		wmTaskbarCreated = msgID
+		trayMutex.Unlock()
+	}
 	className, _ := syscall.UTF16PtrFromString("localuseTray")
 	windowName, _ := syscall.UTF16PtrFromString(serverName)
 
@@ -278,6 +286,23 @@ func stopTray() {
 }
 
 func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	trayMutex.Lock()
+	taskbarMsg := wmTaskbarCreated
+	trayMutex.Unlock()
+	if taskbarMsg != 0 && msg == taskbarMsg {
+		trayMutex.Lock()
+		app := trayAppRef
+		trayMutex.Unlock()
+		if app != nil {
+			if added, _, nerr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&app.nid))); added == 0 {
+				log.Printf("tray: re-register after TaskbarCreated failed (%v)", nerr)
+			} else {
+				log.Printf("tray: icon restored after TaskbarCreated")
+			}
+		}
+		return 0
+	}
+
 	switch msg {
 	case wmTrayMsg:
 		switch lParam {
