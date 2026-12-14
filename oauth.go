@@ -93,13 +93,14 @@ type oauthCode struct {
 }
 
 type oauthState struct {
-	Version   int              `json:"version"`
-	Clients   []oauthClient    `json:"clients"`
-	Pending   []oauthPending   `json:"pending"`
-	Codes     []oauthCode      `json:"codes"`
-	Grants    []oauthGrant     `json:"grants"`
-	Revoked   []string         `json:"revoked_codes,omitempty"`
-	RevokedAt map[string]int64 `json:"revoked_codes_at,omitempty"`
+	Version        int               `json:"version"`
+	Clients        []oauthClient     `json:"clients"`
+	Pending        []oauthPending    `json:"pending"`
+	Codes          []oauthCode       `json:"codes"`
+	Grants         []oauthGrant      `json:"grants"`
+	Revoked        []string          `json:"revoked_codes,omitempty"`
+	RevokedAt      map[string]int64  `json:"revoked_codes_at,omitempty"`
+	RevokedRefresh map[string]string `json:"revoked_refresh,omitempty"`
 }
 
 type oauthStore struct {
@@ -114,7 +115,11 @@ type oauthStore struct {
 	// timestamp when they were consumed so replays are caught even after the
 	// code record is pruned, and eviction is oldest-first (FIFO).
 	revokedCodes map[string]int64
-	lastPrunedAt int64
+	// revokedRefresh maps rotated refresh token hashes to the grant ID they
+	// belonged to so replaying a rotated refresh token revokes the entire grant
+	// family (OAuth 2.1 §4.3.1).
+	revokedRefresh map[string]string
+	lastPrunedAt   int64
 }
 
 func newOAuthStore(path string) *oauthStore {
@@ -126,6 +131,7 @@ func newOAuthStore(path string) *oauthStore {
 		grants:         map[string]*oauthGrant{},
 		grantsByAccess: map[string]*oauthGrant{},
 		revokedCodes:   map[string]int64{},
+		revokedRefresh: map[string]string{},
 	}
 	st.load()
 	return st
@@ -147,6 +153,11 @@ func (st *oauthStore) deleteGrantLocked(id string) {
 			delete(st.grantsByAccess, g.AccessSHA256)
 		}
 		delete(st.grants, id)
+	}
+	for rh, gid := range st.revokedRefresh {
+		if gid == id {
+			delete(st.revokedRefresh, rh)
+		}
 	}
 }
 
@@ -198,6 +209,11 @@ func (st *oauthStore) load() {
 		}
 		st.revokedCodes[h] = ts
 	}
+	for rh, gid := range doc.RevokedRefresh {
+		if _, ok := st.grants[gid]; ok {
+			st.revokedRefresh[rh] = gid
+		}
+	}
 }
 
 func (st *oauthStore) saveLocked() {
@@ -228,6 +244,14 @@ func (st *oauthStore) saveLocked() {
 		doc.RevokedAt = make(map[string]int64, len(st.revokedCodes))
 		for h, ts := range st.revokedCodes {
 			doc.RevokedAt[h] = ts
+		}
+	}
+	if len(st.revokedRefresh) > 0 {
+		doc.RevokedRefresh = make(map[string]string, len(st.revokedRefresh))
+		for rh, gid := range st.revokedRefresh {
+			if _, ok := st.grants[gid]; ok {
+				doc.RevokedRefresh[rh] = gid
+			}
 		}
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
@@ -375,9 +399,21 @@ func validateRedirectURIs(uris []string) error {
 
 // ---- URL helpers -----------------------------------------------------------
 
-// oauthBaseURL is the externally visible base for all OAuth endpoints. It falls
-// back to the request Host so local tests and pre-tunnel use work.
+// oauthBaseURL is the externally visible base for all OAuth endpoints. When a
+// request arrives directly over loopback (no proxy headers), the loopback Host
+// is preserved so local MCP clients can authenticate against
+// http://127.0.0.1:<port>/mcp even while a public tunnel is active.
 func (s *server) oauthBaseURL(r *http.Request) string {
+	if r != nil && isLoopbackRequest(r) {
+		host := strings.TrimSpace(r.Host)
+		if host == "" {
+			host = "127.0.0.1:8787"
+			if s.ui != nil && strings.TrimSpace(s.ui.listenAddr) != "" {
+				host = strings.TrimSpace(s.ui.listenAddr)
+			}
+		}
+		return "http://" + host
+	}
 	if pub := s.publicBaseURL(); pub != "" {
 		return pub
 	}
@@ -415,6 +451,23 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 	})
 }
 
+// withOAuthCORS adds standard CORS headers and handles OPTIONS preflight for
+// OAuth discovery, registration, token, and revocation endpoints so
+// browser-based MCP clients (such as MCP Inspector) can complete discovery.
+func withOAuthCORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id")
+		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // ---- Discovery endpoints ---------------------------------------------------
 
 func (s *server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
@@ -439,16 +492,17 @@ func (s *server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.R
 	}
 	base := s.oauthBaseURL(r)
 	payload := map[string]any{
-		"issuer":                                base,
-		"authorization_endpoint":                base + "/oauth/authorize",
-		"token_endpoint":                        base + "/oauth/token",
-		"registration_endpoint":                 base + "/oauth/register",
-		"revocation_endpoint":                   base + "/oauth/revoke",
-		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
-		"code_challenge_methods_supported":      []string{"S256"},
-		"token_endpoint_auth_methods_supported": []string{"none"},
-		"scopes_supported":                      []string{},
+		"issuer":                                         base,
+		"authorization_endpoint":                         base + "/oauth/authorize",
+		"token_endpoint":                                 base + "/oauth/token",
+		"registration_endpoint":                          base + "/oauth/register",
+		"revocation_endpoint":                            base + "/oauth/revoke",
+		"response_types_supported":                       []string{"code"},
+		"grant_types_supported":                          []string{"authorization_code", "refresh_token"},
+		"code_challenge_methods_supported":               []string{"S256"},
+		"token_endpoint_auth_methods_supported":          []string{"none"},
+		"authorization_response_iss_parameter_supported": true,
+		"scopes_supported":                               []string{},
 	}
 	writeOAuthJSON(w, http.StatusOK, payload)
 }
@@ -480,14 +534,30 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 		return
 	}
+	if req.TokenEndpointAuthMethod != "" && req.TokenEndpointAuthMethod != "none" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only token_endpoint_auth_method=none is supported")
+		return
+	}
+	for _, gt := range req.GrantTypes {
+		if gt != "authorization_code" && gt != "refresh_token" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported grant_type in client metadata")
+			return
+		}
+	}
+	for _, rt := range req.ResponseTypes {
+		if rt != "code" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported response_type in client metadata")
+			return
+		}
+	}
 	raw, err := randomOpaqueToken()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
 		return
 	}
 	name := strings.TrimSpace(req.ClientName)
-	if len(name) > 128 {
-		name = name[:128]
+	if runes := []rune(name); len(runes) > 128 {
+		name = string(runes[:128])
 	}
 	client := &oauthClient{
 		ClientID:    oauthClientIDPrefix + raw[:24],
@@ -500,9 +570,23 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	st.mu.Lock()
 	st.pruneLocked()
 	if len(st.clients) >= oauthMaxClients {
-		st.mu.Unlock()
-		writeOAuthError(w, http.StatusTooManyRequests, "server_error", "too many registered clients")
-		return
+		// Evict the oldest client without an active grant so an unauthenticated
+		// registration flood cannot lock out legitimate new clients for 24h.
+		now := time.Now().Unix()
+		var victimID string
+		var victimAt int64 = 1<<63 - 1
+		for id, c := range st.clients {
+			if !st.clientHasActiveGrantLocked(id, now) && c.CreatedAt < victimAt {
+				victimAt, victimID = c.CreatedAt, id
+			}
+		}
+		if victimID != "" {
+			delete(st.clients, victimID)
+		} else {
+			st.mu.Unlock()
+			writeOAuthError(w, http.StatusTooManyRequests, "server_error", "too many registered clients")
+			return
+		}
 	}
 	st.clients[client.ClientID] = client
 	st.saveLocked()
@@ -782,7 +866,6 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	st.pending[csrf] = p
-	st.saveLocked()
 	st.mu.Unlock()
 
 	data := map[string]string{
@@ -790,6 +873,7 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 		"clientName":  clientDisplayName(client),
 		"redirectURI": redirectURI,
 		"resource":    resource,
+		"error":       "",
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -800,7 +884,13 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 
 func (s *server) resourceMatches(r *http.Request, resource string) bool {
 	resource = strings.TrimSuffix(resource, "/")
-	return resource == "" || resource == s.oauthResourceURL(r)
+	if resource == "" || resource == s.oauthResourceURL(r) {
+		return true
+	}
+	if pub := s.publicBaseURL(); pub != "" && resource == pub+"/mcp" {
+		return true
+	}
+	return false
 }
 
 func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request) {
@@ -827,7 +917,8 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "authorization request expired; restart the flow")
 		return
 	}
-	if _, valid := s.oauthClientValidLocked(pending.ClientID, pending.RedirectURI); !valid {
+	client, valid := s.oauthClientValidLocked(pending.ClientID, pending.RedirectURI)
+	if !valid {
 		delete(st.pending, csrf)
 		st.mu.Unlock()
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "client is no longer registered")
@@ -845,17 +936,29 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 	pairing.mu.Unlock()
 	if !approved {
 		remaining := s.pairingRemainingTries()
+		clientName := clientDisplayName(client)
+		redirectURI := pending.RedirectURI
+		resource := pending.Resource
 		st.mu.Unlock()
-		status := http.StatusBadRequest
-		if remaining == 0 {
-			status = http.StatusTooManyRequests
-		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(status)
-		_ = oauthErrorTemplate.Execute(w, map[string]string{
-			"message":   "配对码不正确或已过期，请重新获取配对码后重试。",
-			"remaining": strconv.Itoa(remaining),
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if remaining == 0 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = oauthErrorTemplate.Execute(w, map[string]string{
+				"message":   "配对码连续输错次数过多，授权已临时锁定 5 分钟。请在 /ui 点击「重新生成配对码」解除锁定。",
+				"remaining": "0",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_ = oauthConsentTemplate.Execute(w, map[string]string{
+			"csrf":        csrf,
+			"clientName":  clientName,
+			"redirectURI": redirectURI,
+			"resource":    resource,
+			"error":       "配对码不正确或已过期，请核对后重试（剩余尝试次数：" + strconv.Itoa(remaining) + "）。",
 		})
 		return
 	}
@@ -886,6 +989,7 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 	}
 	q := loc.Query()
 	q.Set("code", authCode)
+	q.Set("iss", s.oauthBaseURL(r))
 	if pending.State != "" {
 		q.Set("state", pending.State)
 	}
@@ -1023,8 +1127,13 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	refresh := r.Form.Get("refresh_token")
 	clientID := r.Form.Get("client_id")
+	resource := r.Form.Get("resource")
 	if refresh == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
+		return
+	}
+	if resource != "" && !s.resourceMatches(r, resource) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource does not match this server")
 		return
 	}
 	hash := hashToken(refresh)
@@ -1033,6 +1142,14 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	defer st.mu.Unlock()
 	st.pruneLocked()
 	now := time.Now().Unix()
+	if revokedGrantID, replayed := st.revokedRefresh[hash]; replayed {
+		// OAuth 2.1 §4.3.1: replay of a previously rotated refresh token
+		// revokes the entire grant family immediately.
+		st.deleteGrantLocked(revokedGrantID)
+		st.saveLocked()
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token has already been rotated; grant revoked")
+		return
+	}
 	var grant *oauthGrant
 	for _, g := range st.grants {
 		if subtle.ConstantTimeCompare([]byte(g.RefreshSHA256), []byte(hash)) == 1 {
@@ -1058,7 +1175,9 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
 		return
 	}
-	// Rotation: the presented refresh token stops working immediately.
+	// Rotation: the presented refresh token stops working immediately and is
+	// remembered for reuse detection until the grant expires or is revoked.
+	st.revokedRefresh[hash] = grant.ID
 	if grant.AccessSHA256 != "" {
 		delete(st.grantsByAccess, grant.AccessSHA256)
 	}
@@ -1268,6 +1387,7 @@ func (u *localUI) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -1306,6 +1426,7 @@ const oauthConsentHTML = `<!DOCTYPE html>
   .row { margin: 12px 0; }
   .k { font-size: 12px; color: #9ca3af; margin-bottom: 4px; }
   .v { font-size: 13px; word-break: break-all; background: #0f1117; border: 1px solid #2a2f3a; border-radius: 8px; padding: 8px 10px; }
+  .err { margin: 12px 0; padding: 10px 12px; font-size: 13px; color: #fecaca; background: #450a0a; border: 1px solid #991b1b; border-radius: 8px; }
   input[type=text] { font-family: ui-monospace, Consolas, monospace; font-size: 22px; letter-spacing: 6px; width: 100%; box-sizing: border-box;
     background: #0f1117; color: #e5e7eb; border: 1px solid #2a2f3a; border-radius: 8px; padding: 10px 12px; text-align: center; }
   button { width: 100%; margin-top: 18px; padding: 12px; font-size: 15px; font-weight: 600; border: none; border-radius: 8px;
@@ -1318,6 +1439,7 @@ const oauthConsentHTML = `<!DOCTYPE html>
 <div class="wrap">
   <div class="card">
     <h1>授权 MCP 客户端</h1>
+    {{if .error}}<div class="err">{{.error}}</div>{{end}}
     <div class="row"><div class="k">客户端</div><div class="v">{{.clientName}}</div></div>
     <div class="row"><div class="k">跳转地址</div><div class="v">{{.redirectURI}}</div></div>
     {{if .resource}}<div class="row"><div class="k">资源</div><div class="v">{{.resource}}</div></div>{{end}}

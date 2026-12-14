@@ -4,13 +4,19 @@ A local MCP server that gives **any MCP-capable AI client** read / edit / shell 
 access to this Windows machine. One Go binary, no Python or Node runtime.
 
 It was built for **Gemini web** (Developer Mode / custom MCP app, "task mode"), but
-nothing in it is Gemini-specific: the transport is plain MCP Streamable HTTP over a
-JSON-RPC POST, so claude.ai connectors, Claude Code, Codex, Cursor, VS Code, Cline and
-Gemini CLI can all drive the same binary. See [docs/CLIENTS.md](docs/CLIENTS.md).
+nothing in it is Gemini-specific: the transport is standard MCP Streamable HTTP over
+JSON-RPC POST with **OAuth 2.1** (`/mcp`, recommended) or **legacy URL key**
+(`/mcp/<key>`), so Gemini, claude.ai connectors, Claude Code, Codex, Cursor, VS Code,
+Cline, and MCP Inspector can all drive the same binary. See
+[docs/CLIENTS.md](docs/CLIENTS.md) and [docs/OAUTH_SETUP.md](docs/OAUTH_SETUP.md).
 
-> Status: v0.1, self-verified end to end (29/29 closed-loop checks) but **not yet
-> exercised against a hosted client**. Treat the first run as an experiment on a
-> machine you can afford to break.
+## Quick guide for AI agents
+
+When calling `localuse` over MCP:
+- Call `workspace_info` first (no args) when multiple workspaces are configured, and pass `workspace: "<name>"` explicitly on file/shell calls.
+- Prefer `read` / `search_code` / `find_files` / `apply_patch` over `shell` for file operations; pass `expected_sha256` from `read` into `apply_patch` to avoid stale overwrites.
+- Long-running `shell` commands or `profile` agent runs return a `job_id` — poll with `job_query` (passing separate `offset` / `err_offset`, optional `grep`, until `output_complete` is true) and cancel/write stdin via `job_control`.
+- Never attempt to read or modify `.git/`, `.runtime/` (including `.runtime/oauth.json` and `.runtime/secret.key`), or `.mcp-trash/` — all are server-enforced protected paths.
 
 ## Design
 
@@ -106,7 +112,7 @@ The operator console is `http://127.0.0.1:8787/ui` (loopback only, never reachab
 
 ## Publish
 
-The public endpoint needs a stable HTTPS host, because the client connects from the
+The public endpoint needs a stable HTTPS host, because hosted clients connect from the
 vendor's servers:
 
 ```powershell
@@ -115,9 +121,10 @@ tailscale funnel status
 tailscale funnel --https=443 off  # disable
 ```
 
-`https://<machine>.<tailnet>.ts.net/mcp/<key>` is then the URL to register. The console
-has the same on/off switch, behind a provider interface (`-tunnel tailscale|none`) so a
-Cloudflare Named Tunnel provider can be added without touching the MCP layer.
+Register `https://<machine>.<tailnet>.ts.net/mcp` (OAuth 2.1, recommended — approve
+with the 6-digit pairing code in `/ui`) or `https://<machine>.<tailnet>.ts.net/mcp/<key>`
+(legacy URL key). The console has the same on/off switch, behind a provider interface
+(`-tunnel tailscale|none`) and also supports a custom HTTPS reverse proxy URL in `/ui`.
 
 Register it in Gemini at `gemini.google.com/devmode` (or Settings → Connected Apps),
 transport **Streamable HTTP**, then mention `@<app name>` once per new chat.
@@ -184,9 +191,11 @@ and will not work unmodified.
 
 ## Tray icon
 
-Start with `--tray` to get a notification-area icon (no cgo, no extra runtime).
-The icon is `assets/icon.ico` (9 sizes, 16–256 px); without that file the stock
-application icon is used.
+Double-clicking `localuse.exe` (bare launch with no CLI arguments) enables the
+notification-area icon automatically; pass `--tray` explicitly when launching with
+flags, or `--tray=false` to run headless. The icon automatically re-registers if
+Windows Explorer restarts (`TaskbarCreated`). The icon uses `assets/icon.ico`
+(9 sizes, 16–256 px); without that file the stock application icon is used.
 
 | Action | Result |
 |---|---|
@@ -224,7 +233,7 @@ confirmation.
 
 It does **not** widen what the file tools can open: the results carry absolute paths,
 and `read` still refuses anything outside a configured root. The intended flow is
-"find with `find_files`, then read with `shell_exec` or add that directory as a root".
+"find with `find_files`, then inspect with `shell` or add that directory as a workspace".
 
 Everything's HTTP server is a separate service with its own exposure. On this machine
 it listens on `0.0.0.0:23333` with no credentials and file download enabled, so anyone
@@ -235,19 +244,16 @@ username/password in Everything → Tools → Options → HTTP Server.
 
 Read this before exposing it to the internet.
 
-- **Reset the key when it leaks.** `/ui` → **Reset key**, or the tray's **Reset URL key…**.
-  The old URL starts returning 404 immediately; re-register the custom app with the new
-  one. The key lives in `.runtime/secret.key`.
-- **The URL key is the only credential.** Anyone who obtains
-  `.../mcp/<43-char-key>` can read, write and execute as your user. Treat it as a
-  password: it must not appear in screenshots, issues or chat logs.
+- **Two isolated auth domains.**
+  - **OAuth 2.1 (`/mcp`, recommended):** requires PKCE `S256` and operator approval with a 6-digit single-use pairing code from `/ui` (5 min TTL, locked after 6 failures). Tokens are 256-bit opaque values stored only as SHA-256 hashes in `.runtime/oauth.json`; refresh tokens rotate on every use with replay-triggered grant revocation. Revoke any client immediately in `/ui` or via `POST /oauth/revoke`.
+  - **Legacy URL key (`/mcp/<key>`) & named clients (`-clients`):** anyone who obtains `.../mcp/<43-char-key>` can read, write and execute as your user. Treat it as a password (never put it in screenshots, issues or chat logs). Rotate immediately via `/ui` → **Reset key** or the tray's **Reset URL key…**; the old URL returns 404 immediately.
 - **Not a sandbox.** Commands run with your user rights. Use a VM or a separate
   account for untrusted work.
 - **The console (`/ui`) is loopback-only and cross-site protected.** Requests must
   come from loopback with a same-origin `Sec-Fetch-Site` (or none) and, for
   mutations, an `X-Local-UI: 1` header, so a random web page cannot toggle Funnel.
 - **Path tools are confined to `--root`**, symlinks are resolved before the check, and
-  `.git` / `.runtime` / `.mcp-trash` are refused.
+  `.git` / `.runtime` (including `secret.key`, `oauth.json`, `audit.jsonl`) / `.mcp-trash` are refused.
 - **Delete hook:** commands containing a delete verb are inspected before running;
   targets outside the workspace, the workspace root itself, control files and
   shell-variable paths are refused. Deleting inside the workspace is allowed, or

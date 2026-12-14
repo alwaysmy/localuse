@@ -661,15 +661,32 @@ func TestOAuthRefreshTokenRotation(t *testing.T) {
 	if tr.AccessToken == access {
 		t.Fatal("access token was not rotated")
 	}
-	// The old refresh token is invalidated.
+	// Chained rotation with the new refresh token succeeds.
+	fresh := tokenRequest(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tr.RefreshToken}})
+	if fresh.Code != http.StatusOK {
+		t.Fatalf("new refresh token rejected: %d %s", fresh.Code, fresh.Body.String())
+	}
+	var tr2 tokenResponse
+	if err := json.Unmarshal(fresh.Body.Bytes(), &tr2); err != nil {
+		t.Fatal(err)
+	}
+	// Replaying an already-rotated refresh token is rejected AND revokes the
+	// entire grant family (OAuth 2.1 §4.3.1).
 	old := tokenRequest(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}})
 	if old.Code != http.StatusBadRequest {
 		t.Fatalf("old refresh token should be rejected after rotation, got %d", old.Code)
 	}
-	// The new refresh token still works.
-	fresh := tokenRequest(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tr.RefreshToken}})
-	if fresh.Code != http.StatusOK {
-		t.Fatalf("new refresh token rejected: %d %s", fresh.Code, fresh.Body.String())
+	afterReplay := tokenRequest(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tr2.RefreshToken}})
+	if afterReplay.Code != http.StatusBadRequest {
+		t.Fatalf("latest refresh token must be revoked after replay, got %d", afterReplay.Code)
+	}
+	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(jsonBody(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})))
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Authorization", "Bearer "+tr2.AccessToken)
+	mcpRec := httptest.NewRecorder()
+	s.routes().ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusUnauthorized {
+		t.Fatalf("access token must be revoked after refresh replay, got %d", mcpRec.Code)
 	}
 }
 
@@ -1399,5 +1416,181 @@ func TestOAuthRevokedCodesEvictsOldestFirstAndExpiresAfterRefreshTTL(t *testing.
 	}
 	if total != oauthMaxRevokedCodes {
 		t.Fatalf("expected %d revoked codes after prune, got %d", oauthMaxRevokedCodes, total)
+	}
+}
+
+func TestOAuthLoopbackCoexistsWithPublicTunnel(t *testing.T) {
+	s := newOAuthTestServer(t)
+	if err := s.settings.setNetwork(networkConfig{PublicMode: "custom", CustomPublicURL: "https://pub.example.com"}); err != nil {
+		t.Fatalf("setNetwork: %v", err)
+	}
+
+	// Direct loopback request (no proxy headers) preserves loopback origin.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/.well-known/oauth-protected-resource", nil)
+	req.Host = "127.0.0.1:8787"
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("discovery failed: %d", rec.Code)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta["resource"] != "http://127.0.0.1:8787/mcp" {
+		t.Fatalf("loopback resource = %v, want http://127.0.0.1:8787/mcp", meta["resource"])
+	}
+
+	// Proxied request (X-Forwarded-Proto) uses the configured public URL.
+	pubReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/.well-known/oauth-protected-resource", nil)
+	pubReq.Host = "127.0.0.1:8787"
+	pubReq.Header.Set("X-Forwarded-Proto", "https")
+	pubRec := httptest.NewRecorder()
+	s.routes().ServeHTTP(pubRec, pubReq)
+	var pubMeta map[string]any
+	if err := json.Unmarshal(pubRec.Body.Bytes(), &pubMeta); err != nil {
+		t.Fatal(err)
+	}
+	if pubMeta["resource"] != "https://pub.example.com/mcp" {
+		t.Fatalf("public resource = %v, want https://pub.example.com/mcp", pubMeta["resource"])
+	}
+}
+
+func TestOAuthDCREvictionAndMetadataValidation(t *testing.T) {
+	s := newOAuthTestServer(t)
+
+	// Reject unsupported auth method / grant type / response type.
+	badCases := []map[string]any{
+		{"redirect_uris": []string{"https://a.example/cb"}, "token_endpoint_auth_method": "client_secret_basic"},
+		{"redirect_uris": []string{"https://a.example/cb"}, "grant_types": []string{"client_credentials"}},
+		{"redirect_uris": []string{"https://a.example/cb"}, "response_types": []string{"token"}},
+	}
+	for _, body := range badCases {
+		rec := oauthRequest(t, s, http.MethodPost, "/oauth/register", jsonBody(t, body),
+			map[string]string{"Content-Type": "application/json"})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %v, got %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Fill oauthMaxClients with inactive clients; the next registration must
+	// evict the oldest inactive client instead of locking out with 429.
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	now := time.Now().Unix()
+	for i := 0; i < oauthMaxClients; i++ {
+		id := fmt.Sprintf("mcp_inactive_%04d", i)
+		st.clients[id] = &oauthClient{
+			ClientID:    id,
+			RedirectURI: []string{"https://inactive.example/cb"},
+			CreatedAt:   now - int64(oauthMaxClients-i),
+		}
+	}
+	st.mu.Unlock()
+
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/register", jsonBody(t, map[string]any{
+		"client_name":   "legit-client",
+		"redirect_uris": []string{"https://legit.example/cb"},
+	}), map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 via inactive eviction, got %d %s", rec.Code, rec.Body.String())
+	}
+	st.mu.Lock()
+	_, oldestStillPresent := st.clients["mcp_inactive_0000"]
+	st.mu.Unlock()
+	if oldestStillPresent {
+		t.Fatal("oldest inactive client should have been evicted")
+	}
+}
+
+func TestOAuthCORSAndTrailingSlashMCP(t *testing.T) {
+	s := newOAuthTestServer(t)
+
+	// OPTIONS preflight on discovery & token endpoints.
+	for _, p := range []string{"/.well-known/oauth-authorization-server", "/oauth/token"} {
+		req := httptest.NewRequest(http.MethodOptions, p, nil)
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("OPTIONS %s = %d, want 204", p, rec.Code)
+		}
+		if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+			t.Fatalf("OPTIONS %s missing CORS header", p)
+		}
+	}
+
+	// Discovery advertises RFC 9207 iss parameter support.
+	asRec := oauthRequest(t, s, http.MethodGet, "/.well-known/oauth-authorization-server", nil, nil)
+	var asMeta map[string]any
+	if err := json.Unmarshal(asRec.Body.Bytes(), &asMeta); err != nil {
+		t.Fatal(err)
+	}
+	if asMeta["authorization_response_iss_parameter_supported"] != true {
+		t.Fatalf("expected authorization_response_iss_parameter_supported=true, got %v", asMeta["authorization_response_iss_parameter_supported"])
+	}
+
+	// Trailing slash /mcp/ behaves as Bearer endpoint (401 with WWW-Authenticate), not 404.
+	req := httptest.NewRequest(http.MethodPost, "/mcp/", bytes.NewReader(jsonBody(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer invalid-token")
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("/mcp/ with invalid bearer = %d, want 401", rec.Code)
+	}
+	www := rec.Header().Get("WWW-Authenticate")
+	if !strings.Contains(www, `error="invalid_token"`) || !strings.Contains(www, "resource_metadata=") {
+		t.Fatalf("unexpected WWW-Authenticate: %q", www)
+	}
+}
+
+func TestOAuthAuthorizeInlineRetryAndIssParam(t *testing.T) {
+	s := newOAuthTestServer(t)
+	cid := registerClient(t, s, "retry-client", "https://retry.example/cb")
+	_, challenge := pkcePair()
+
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {cid},
+		"redirect_uri":          {"https://retry.example/cb"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"st-retry"},
+	}
+	getRec := oauthRequest(t, s, http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("authorize GET = %d", getRec.Code)
+	}
+	m := csrfRe.FindSubmatch(getRec.Body.Bytes())
+	if len(m) != 2 {
+		t.Fatalf("missing csrf token in consent page: %s", getRec.Body.String())
+	}
+	csrf := string(m[1])
+
+	// Wrong pairing code re-renders the consent form with the same CSRF token.
+	wrongRec := oauthRequest(t, s, http.MethodPost, "/oauth/authorize",
+		[]byte(url.Values{"csrf": {csrf}, "code": {"000000"}}.Encode()),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if wrongRec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong pairing code = %d, want 400", wrongRec.Code)
+	}
+	if !strings.Contains(wrongRec.Body.String(), csrf) {
+		t.Fatal("expected inline retry consent form containing the same csrf token")
+	}
+
+	// Submitting the right code with the same CSRF succeeds and includes RFC 9207 iss.
+	code, _, _ := s.currentPairingCode()
+	okRec := oauthRequest(t, s, http.MethodPost, "/oauth/authorize",
+		[]byte(url.Values{"csrf": {csrf}, "code": {code}}.Encode()),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if okRec.Code != http.StatusFound {
+		t.Fatalf("retry with valid code = %d %s", okRec.Code, okRec.Body.String())
+	}
+	loc, err := url.Parse(okRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loc.Query().Get("iss") == "" || loc.Query().Get("code") == "" || loc.Query().Get("state") != "st-retry" {
+		t.Fatalf("unexpected redirect query: %v", loc.RawQuery)
 	}
 }

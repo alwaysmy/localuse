@@ -346,10 +346,10 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("/mcp/", s.handleMCP)
-	mux.HandleFunc("/.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
-	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", s.handleOAuthProtectedResource)
-	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
-	mux.HandleFunc("/oauth/register", s.handleOAuthRegister)
+	mux.HandleFunc("/.well-known/oauth-protected-resource", withOAuthCORS(s.handleOAuthProtectedResource))
+	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", withOAuthCORS(s.handleOAuthProtectedResource))
+	mux.HandleFunc("/.well-known/oauth-authorization-server", withOAuthCORS(s.handleOAuthAuthorizationServer))
+	mux.HandleFunc("/oauth/register", withOAuthCORS(s.handleOAuthRegister))
 	mux.HandleFunc("/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -360,8 +360,8 @@ func (s *server) routes() http.Handler {
 			writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
 		}
 	})
-	mux.HandleFunc("/oauth/token", s.handleOAuthToken)
-	mux.HandleFunc("/oauth/revoke", s.handleOAuthRevoke)
+	mux.HandleFunc("/oauth/token", withOAuthCORS(s.handleOAuthToken))
+	mux.HandleFunc("/oauth/revoke", withOAuthCORS(s.handleOAuthRevoke))
 	mux.HandleFunc("/blob/", s.handleBlob)
 	mux.HandleFunc("/favicon.ico", s.handleIcon("image/x-icon", func() []byte { ensureIcons(); return iconICO32 }))
 	mux.HandleFunc("/icon.png", s.handleIcon("image/png", func() []byte { ensureIcons(); return iconPNG128 }))
@@ -529,10 +529,15 @@ func bearerToken(r *http.Request) string {
 }
 
 // writeBearerChallenge answers 401 with the RFC 9728 resource metadata pointer.
-func (s *server) writeBearerChallenge(w http.ResponseWriter, r *http.Request) {
+func (s *server) writeBearerChallenge(w http.ResponseWriter, r *http.Request, invalidToken bool) {
 	metadata := s.oauthBaseURL(r) + "/.well-known/oauth-protected-resource"
+	challenge := `Bearer resource_metadata="` + metadata + `"`
+	if invalidToken {
+		challenge += `, error="invalid_token"`
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+metadata+`"`)
+	w.Header().Set("WWW-Authenticate", challenge)
+	w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(rpcResponse{
 		JSONRPC: "2.0",
@@ -542,16 +547,28 @@ func (s *server) writeBearerChallenge(w http.ResponseWriter, r *http.Request) {
 
 // handleMCP authenticates an MCP request. Two credential domains coexist:
 //   - /mcp/<key>: legacy URL path key (and named client tokens)
-//   - /mcp + Authorization: Bearer <OAuth access token>
+//   - /mcp (or /mcp/) + Authorization: Bearer <OAuth access token>
 //
 // /mcp/<key> keeps its historical 404 for a wrong key so the existence of the
 // endpoint is not advertised. /mcp without a valid bearer answers 401 with the
 // RFC 9728 resource metadata pointer, the discovery entry point for clients.
 func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" && allowedOrigin(origin) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id")
+		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	path := r.URL.Path
 	clientID := ""
 	authorized := false
-	if path == "/mcp" {
+	isBearerPath := path == "/mcp" || path == "/mcp/"
+	if isBearerPath {
 		if id, ok := s.authenticateMCPBearer(bearerToken(r)); ok {
 			clientID, authorized = id, true
 		}
@@ -561,18 +578,19 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !authorized {
-		if strings.HasPrefix(path, "/mcp/") {
+		if !isBearerPath {
 			// Preserve the historical behavior for URL-key clients: an
 			// unknown key looks like a missing endpoint.
 			http.NotFound(w, r)
 			return
 		}
-		if bearerToken(r) != "" {
+		hasToken := bearerToken(r) != ""
+		if hasToken {
 			s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "unauthorized"})
 		} else {
 			s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "authorization_required"})
 		}
-		s.writeBearerChallenge(w, r)
+		s.writeBearerChallenge(w, r, hasToken)
 		return
 	}
 	r = r.WithContext(withClient(r.Context(), clientID))
