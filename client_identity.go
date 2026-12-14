@@ -98,13 +98,6 @@ func (s *server) authenticateMCP(token string) (string, bool) {
 		return legacyClientID, true
 	}
 
-	// OAuth access tokens are opaque 256-bit values minted by the token
-	// endpoint, unlike the 32-byte URL key. A valid grant maps onto the
-	// stable per-client identity so job isolation covers OAuth clients too.
-	if grant, ok := s.oauthAuthenticateBearer(token); ok {
-		return oauthClientIdentifier(grant.ClientID), true
-	}
-
 	// Named tokens are canonical, unpadded base64url encodings of 32 bytes.
 	// The configured hash covers the text in the URL, not the decoded bytes.
 	if s.clientsPath == "" || len(token) != base64.RawURLEncoding.EncodedLen(32) ||
@@ -127,6 +120,16 @@ func (s *server) authenticateMCP(token string) (string, bool) {
 		}
 	}
 	return id, id != ""
+}
+
+// authenticateMCPBearer authenticates OAuth 2.1 Bearer tokens presented on /mcp.
+// Kept separate from authenticateMCP so OAuth bearer tokens are never accepted
+// in URL paths (/mcp/<token>) and legacy URL keys are not accepted as Bearer.
+func (s *server) authenticateMCPBearer(token string) (string, bool) {
+	if clientID, ok := s.oauthAuthenticateBearer(token); ok {
+		return oauthClientIdentifier(clientID), true
+	}
+	return "", false
 }
 
 // oauthClientIdentifier maps an OAuth client_id onto a stable ClientID used by

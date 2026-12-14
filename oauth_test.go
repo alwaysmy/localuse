@@ -195,11 +195,11 @@ func TestOAuthDiscoveryMetadata(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
 			t.Fatalf("%s: invalid JSON: %v", path, err)
 		}
-		if !strings.HasSuffix(meta.Resource, "/mcp") {
-			t.Fatalf("%s: resource=%q", path, meta.Resource)
-		}
 		if len(meta.AuthorizationServers) != 1 || meta.AuthorizationServers[0] == "" {
 			t.Fatalf("%s: authorization_servers=%v", path, meta.AuthorizationServers)
+		}
+		if want := meta.AuthorizationServers[0] + "/mcp"; meta.Resource != want {
+			t.Fatalf("%s: resource=%q want=%q", path, meta.Resource, want)
 		}
 		if len(meta.BearerMethods) != 1 || meta.BearerMethods[0] != "header" {
 			t.Fatalf("%s: bearer_methods_supported=%v", path, meta.BearerMethods)
@@ -821,11 +821,31 @@ func TestOAuthStateFileIsProtected(t *testing.T) {
 	if _, err := os.Stat(s.oauthPath); err != nil {
 		t.Fatalf("oauth.json missing at %s: %v", s.oauthPath, err)
 	}
-	out, fail := callToolFixture(t, s, access, "read", map[string]any{"path": rel})
+	readViaBearer := func(path string) (string, bool) {
+		rec := mcpRequest(t, s, http.MethodPost, "/mcp", jsonBody(t, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "read", "arguments": map[string]any{"path": path}},
+		}), access)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tool read via OAuth Bearer HTTP status = %d", rec.Code)
+		}
+		var resp struct {
+			Result toolResult `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Result.Content) == 0 {
+			t.Fatalf("tool read decode failed: %s", rec.Body.String())
+		}
+		return resp.Result.Content[0].Text, resp.Result.IsError
+	}
+	out, fail := readViaBearer(rel)
 	requireToolError(t, out, fail, "protected_path")
 
-	// The full absolute path is also refused.
-	out, fail = callToolFixture(t, s, access, "read", map[string]any{"path": s.oauthPath})
+	// The full absolute path is also refused via OAuth Bearer.
+	out, fail = readViaBearer(s.oauthPath)
+	requireToolError(t, out, fail, "protected_path")
+
+	// And refused via legacy URL key too.
+	out, fail = callToolFixture(t, s, s.key, "read", map[string]any{"path": rel})
 	requireToolError(t, out, fail, "protected_path")
 }
 
@@ -1155,5 +1175,153 @@ func TestOAuthStateInUIStateEndpoint(t *testing.T) {
 	}
 	if !strings.HasSuffix(st.OAuthEndpoint, "/mcp") {
 		t.Fatalf("oauth_endpoint = %q", st.OAuthEndpoint)
+	}
+}
+
+func TestOAuthCredentialDomainIsolation(t *testing.T) {
+	s := newOAuthTestServer(t)
+	_, access, _, _, _ := fullOAuthFlow(t, s, "domain-iso")
+	body := jsonBody(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+	// An OAuth access token must NOT authenticate via the legacy URL-key path.
+	if rec := mcpRequest(t, s, http.MethodPost, "/mcp/"+access, body, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("OAuth token on /mcp/<key> should return 404, got %d", rec.Code)
+	}
+	// The legacy static key must NOT authenticate as an OAuth Bearer token on /mcp.
+	if rec := mcpRequest(t, s, http.MethodPost, "/mcp", body, s.key); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy key as Bearer on /mcp should return 401, got %d", rec.Code)
+	}
+	// Legacy key still works on /mcp/<key>, and OAuth token still works on /mcp.
+	if rec := mcpRequest(t, s, http.MethodPost, "/mcp/"+s.key, body, ""); rec.Code != http.StatusOK {
+		t.Fatalf("legacy key on /mcp/<key> should return 200, got %d", rec.Code)
+	}
+	if rec := mcpRequest(t, s, http.MethodPost, "/mcp", body, access); rec.Code != http.StatusOK {
+		t.Fatalf("OAuth token on /mcp should return 200, got %d", rec.Code)
+	}
+}
+
+func TestOAuthExpiredCodeReplayRevokesGrant(t *testing.T) {
+	s := newOAuthTestServer(t)
+	redirectURI := "https://client.example/cb"
+	clientID := registerClient(t, s, "expired-replay", redirectURI)
+	verifier, challenge := pkcePair()
+	loc, status := authorizeFlow(t, s, clientID, redirectURI, challenge, "", "")
+	if status != http.StatusFound {
+		t.Fatalf("authorize status=%d", status)
+	}
+	u, _ := url.Parse(loc)
+	code := u.Query().Get("code")
+
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	}
+	first := tokenRequest(t, s, form)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first exchange failed: %d %s", first.Code, first.Body.String())
+	}
+	var tr tokenResponse
+	if err := json.Unmarshal(first.Body.Bytes(), &tr); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate the authorization code record expiring and being pruned from st.codes,
+	// while st.revokedCodes still remembers its hash.
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	delete(st.codes, hashToken(code))
+	st.mu.Unlock()
+
+	// Replaying the pruned code must still revoke the previously issued grant.
+	second := tokenRequest(t, s, form)
+	if second.Code != http.StatusBadRequest || !strings.Contains(second.Body.String(), "invalid_grant") {
+		t.Fatalf("replayed expired code should fail with invalid_grant: %d %s", second.Code, second.Body.String())
+	}
+	body := jsonBody(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+	if rec := mcpRequest(t, s, http.MethodPost, "/mcp", body, tr.AccessToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("access token must be revoked after expired-code replay, got %d", rec.Code)
+	}
+	ref := tokenRequest(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tr.RefreshToken}})
+	if ref.Code != http.StatusBadRequest {
+		t.Fatalf("refresh token must be revoked after expired-code replay, got %d", ref.Code)
+	}
+}
+
+func TestOAuthClientWithActiveGrantSurvivesClientTTL(t *testing.T) {
+	s := newOAuthTestServer(t)
+	clientID, _, _, redirectURI, _ := fullOAuthFlow(t, s, "long-lived-client")
+
+	// Backdate the client registration well past oauthClientTTL (24h).
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	st.clients[clientID].CreatedAt = time.Now().Add(-48 * time.Hour).Unix()
+	st.pruneLocked()
+	_, clientKept := st.clients[clientID]
+	st.mu.Unlock()
+
+	if !clientKept {
+		t.Fatal("client with an active grant was pruned after oauthClientTTL")
+	}
+	// Grant summary in UI API should still resolve the client's display name.
+	summaries := s.oauthGrantSummaries()
+	if len(summaries) != 1 || summaries[0].ClientName != "long-lived-client" {
+		t.Fatalf("expected client name preserved in grant summary, got %+v", summaries)
+	}
+	// The client should still be allowed to re-authorize while it holds an active grant.
+	_, challenge := pkcePair()
+	loc, status := authorizeFlow(t, s, clientID, redirectURI, challenge, "", "")
+	if status != http.StatusFound || !strings.Contains(loc, "code=") {
+		t.Fatalf("re-authorize for active client failed: status=%d loc=%q", status, loc)
+	}
+}
+
+func TestOAuthPKCEVerifierAllowsUnreservedChars(t *testing.T) {
+	s := newOAuthTestServer(t)
+	redirectURI := "https://client.example/cb"
+	clientID := registerClient(t, s, "pkce-unreserved", redirectURI)
+	// RFC 7636 §4.1 allows ALPHA / DIGIT / "-" / "." / "_" / "~" (43..128 chars).
+	verifier := "aB3.dE6~gH9-jK2_mN5.pQ8~rS1-tU4_vW7.xY0~zA2345"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	loc, status := authorizeFlow(t, s, clientID, redirectURI, challenge, "", "")
+	if status != http.StatusFound {
+		t.Fatalf("authorize status=%d", status)
+	}
+	u, _ := url.Parse(loc)
+	code := u.Query().Get("code")
+	rec := tokenRequest(t, s, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("RFC 7636 unreserved verifier rejected: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOAuthBearerUpdatesLastUsedAt(t *testing.T) {
+	s := newOAuthTestServer(t)
+	_, access, _, _, _ := fullOAuthFlow(t, s, "last-used")
+
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	for _, g := range st.grants {
+		g.LastUsedAt = 1000
+	}
+	st.mu.Unlock()
+
+	body := jsonBody(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+	if rec := mcpRequest(t, s, http.MethodPost, "/mcp", body, access); rec.Code != http.StatusOK {
+		t.Fatalf("valid token rejected: %d", rec.Code)
+	}
+	summaries := s.oauthGrantSummaries()
+	if len(summaries) != 1 || summaries[0].LastUsedAt <= 1000 {
+		t.Fatalf("expected LastUsedAt updated on bearer auth, got %+v", summaries)
 	}
 }

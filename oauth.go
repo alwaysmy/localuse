@@ -201,8 +201,17 @@ func (st *oauthStore) saveLocked() {
 // pruneLocked drops expired records and caps memory growth. Caller holds mu.
 func (st *oauthStore) pruneLocked() {
 	now := time.Now().Unix()
+	for id, g := range st.grants {
+		if g.RefreshExpires() <= now {
+			delete(st.grants, id)
+		}
+	}
+	activeClients := make(map[string]bool, len(st.grants))
+	for _, g := range st.grants {
+		activeClients[g.ClientID] = true
+	}
 	for id, c := range st.clients {
-		if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) {
+		if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) && !activeClients[id] {
 			delete(st.clients, id)
 		}
 	}
@@ -214,11 +223,6 @@ func (st *oauthStore) pruneLocked() {
 	for h, c := range st.codes {
 		if c.ExpiresAt <= now {
 			delete(st.codes, h)
-		}
-	}
-	for id, g := range st.grants {
-		if g.RefreshExpires() <= now {
-			delete(st.grants, id)
 		}
 	}
 	if len(st.codes) > oauthMaxCodes {
@@ -336,14 +340,14 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 
 // ---- Discovery endpoints ---------------------------------------------------
 
-func (s *server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request, suffix string) {
+func (s *server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
 		return
 	}
 	base := s.oauthBaseURL(r)
 	payload := map[string]any{
-		"resource":                 base + "/mcp" + suffix,
+		"resource":                 base + "/mcp",
 		"authorization_servers":    []string{base},
 		"bearer_methods_supported": []string{"header"},
 		"scopes_supported":         []string{},
@@ -444,8 +448,18 @@ func (s *server) oauthClientValidLocked(clientID, redirectURI string) (*oauthCli
 	if !ok {
 		return nil, false
 	}
-	if time.Now().Unix()-c.CreatedAt > int64(oauthClientTTL.Seconds()) {
-		return nil, false
+	now := time.Now().Unix()
+	if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) {
+		hasActiveGrant := false
+		for _, g := range st.grants {
+			if g.ClientID == clientID && g.RefreshesAt > now {
+				hasActiveGrant = true
+				break
+			}
+		}
+		if !hasActiveGrant {
+			return nil, false
+		}
 	}
 	for _, u := range c.RedirectURI {
 		if u == redirectURI {
@@ -614,6 +628,17 @@ func (s *server) pairingRemainingTries() int {
 func isBase64URL(s string) bool {
 	for _, r := range s {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// isPKCEVerifier checks RFC 7636 §4.1 unreserved characters:
+// ALPHA / DIGIT / "-" / "." / "_" / "~".
+func isPKCEVerifier(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '.' || r == '_' || r == '~') {
 			return false
 		}
 	}
@@ -837,7 +862,7 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, client_id, redirect_uri and code_verifier are required")
 		return
 	}
-	if len(verifier) < 43 || len(verifier) > 128 || !isBase64URL(verifier) {
+	if len(verifier) < 43 || len(verifier) > 128 || !isPKCEVerifier(verifier) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid code_verifier")
 		return
 	}
@@ -848,10 +873,13 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	st.pruneLocked()
 	now := time.Now().Unix()
 	rec, ok := st.codes[hash]
-	if ok && rec.UsedAt > 0 {
+	if (ok && rec.UsedAt > 0) || st.revokedCodes[hash] {
 		// Replay of a consumed authorization code: revoke every token issued
-		// from it (OAuth 2.1 / RFC 6749 §4.1.2).
-		delete(st.grants, rec.GrantID)
+		// from it (OAuth 2.1 / RFC 6749 §4.1.2), even if the code record has
+		// already expired and been pruned from st.codes.
+		if ok && rec.GrantID != "" {
+			delete(st.grants, rec.GrantID)
+		}
 		for id, g := range st.grants {
 			if g.CodeHash == hash {
 				delete(st.grants, id)
@@ -1023,12 +1051,11 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 
 // ---- MCP bearer authentication ---------------------------------------------
 
-// oauthAuthenticate resolves the grant for an MCP request's bearer token. It is
-// deliberately lazy: tokens that fail OAuth are still checked against the
-// legacy /mcp/<key> path, so both credential domains coexist.
-func (s *server) oauthAuthenticateBearer(token string) (*oauthGrant, bool) {
+// oauthAuthenticateBearer resolves the client ID for an MCP request's OAuth
+// bearer token and records its LastUsedAt timestamp.
+func (s *server) oauthAuthenticateBearer(token string) (string, bool) {
 	if token == "" || s.oauthStoreRef() == nil || strings.ContainsAny(token, " \t\r\n") {
-		return nil, false
+		return "", false
 	}
 	hash := hashToken(token)
 	st := s.oauthStoreRef()
@@ -1038,10 +1065,11 @@ func (s *server) oauthAuthenticateBearer(token string) (*oauthGrant, bool) {
 	now := time.Now().Unix()
 	for _, g := range st.grants {
 		if g.AccessSHA256 != "" && subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 && g.AccessExpiresAt > now {
-			return g, true
+			g.LastUsedAt = now
+			return g.ClientID, true
 		}
 	}
-	return nil, false
+	return "", false
 }
 
 // ---- Operator console API (loopback only) ----------------------------------

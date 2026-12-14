@@ -346,12 +346,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("/mcp/", s.handleMCP)
-	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
-		s.handleOAuthProtectedResource(w, r, "")
-	})
-	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", func(w http.ResponseWriter, r *http.Request) {
-		s.handleOAuthProtectedResource(w, r, "/mcp")
-	})
+	mux.HandleFunc("/.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", s.handleOAuthProtectedResource)
 	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
 	mux.HandleFunc("/oauth/register", s.handleOAuthRegister)
 	mux.HandleFunc("/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
@@ -556,7 +552,7 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	clientID := ""
 	authorized := false
 	if path == "/mcp" {
-		if id, ok := s.authenticateMCP(bearerToken(r)); ok {
+		if id, ok := s.authenticateMCPBearer(bearerToken(r)); ok {
 			clientID, authorized = id, true
 		}
 	} else if strings.HasPrefix(path, "/mcp/") {
