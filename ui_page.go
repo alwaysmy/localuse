@@ -1519,7 +1519,7 @@ function pollRefresh() {
   fetch('/ui/api/state')
     .then(function (r) { return r.json(); })
     .then(render)
-    .catch(function () {})
+    .catch(function () { $('dot').className = 'dot down'; $('sidebar-status').textContent = '连接中断'; })
     .finally(function () { _refreshInFlight = false; });
 }
 function pollOAuthPairing() {

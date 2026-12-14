@@ -12,27 +12,27 @@
 Credential domains are strictly isolated:
 - An OAuth access token is **rejected** on `/mcp/<key>` (`404`).
 - The static URL key (or a named client token) is **rejected** as a Bearer token on `/mcp` (`401`).
-- Both modes can be active simultaneously; each OAuth client gets its own isolated client identity (`oauth_<hex>`), so background jobs and snapshots are isolated per client.
+- Both modes can be active simultaneously; each OAuth client is registered with an `mcp_<24 chars>` client ID and mapped to an isolated internal client identity (`oauth_<hex>`), so background jobs and snapshots are isolated per client.
 
 ## 2. Prerequisites
 
 ### Remote / Hosted Clients (Gemini, Claude.ai, etc.)
-Hosted clients connect over HTTPS, so publish `localuse` through Tailscale Funnel (or a custom HTTPS reverse proxy configured in `/ui` → **Network**):
+Hosted clients connect over HTTPS, so publish `localuse` through Tailscale Funnel (or a custom HTTPS reverse proxy configured in `/ui` → **连接与概览 → MCP 网络与公网接入通道**):
 
 ```powershell
 tailscale funnel --bg 8787
 tailscale funnel status
 ```
 
-You can also toggle public access from the tray icon or `/ui` (`http://127.0.0.1:8787/ui`).
+You can also toggle public access from the tray icon or `/ui` (`http://127.0.0.1:8787/ui`, or `http://<listen>/ui` when `-listen` is customized).
 
 ### Local Clients (Cursor, VS Code, Claude Code, etc.)
-Local clients can connect directly to `http://127.0.0.1:8787/mcp` without enabling a tunnel.
+Local clients can connect directly to `http://127.0.0.1:8787/mcp` (or `http://<listen>/mcp`) without enabling a tunnel.
 
 ## 3. Connecting an OAuth 2.1 MCP Client
 
 1. **Open the local operator console** at `http://127.0.0.1:8787/ui` (loopback only).
-   - Under **连接与概览 → OAuth 接入**, copy the **OAuth MCP Endpoint** (`https://<host>/mcp` when public access is active, or `http://127.0.0.1:8787/mcp` locally).
+   - Under **连接与概览 → OAuth 接入**, copy the **OAuth MCP Endpoint** (`https://<host>/mcp` when public access is active, or `http://<listen>/mcp` locally).
    - Keep the **6-digit pairing code** visible (rotates every ~5 minutes; single-use).
 
 2. **Add the MCP server in your client**:
@@ -50,8 +50,8 @@ Local clients can connect directly to `http://127.0.0.1:8787/mcp` without enabli
 
 - **Access token**: 1 hour (`3600s`).
 - **Refresh token**: 30 days, **rotated on every refresh** (the previous refresh token is invalidated immediately).
-- **Authorization code**: 5 minutes, single-use. Replaying a consumed code immediately revokes all tokens issued from that code (OAuth 2.1 / RFC 6749 §4.1.2).
-- **State file**: Persisted at `.runtime/oauth.json` (`0600`, stores SHA-256 hashes of tokens, never plaintext). Protected from all MCP file tools (`protected_path`).
+- **Authorization code**: 2 minutes (`120s`), single-use. Replaying a consumed code immediately revokes all tokens issued from that code (OAuth 2.1 / RFC 6749 §4.1.2).
+- **State file**: Persisted at `.runtime/oauth.json` (`0600` on Unix; stores SHA-256 hashes of tokens, never plaintext). Protected from all MCP file tools (`protected_path`).
 
 ### Revoking Access
 - **From `/ui`**: Open **连接与概览 → OAuth 接入 → 已授权客户端**, click **撤销** next to the grant. Access stops immediately.
@@ -71,6 +71,6 @@ Local clients can connect directly to `http://127.0.0.1:8787/mcp` without enabli
 
 ## 6. Troubleshooting
 
-- **Pairing code locked out**: After 5 consecutive wrong pairing codes, authorization is temporarily locked. Click **刷新配对码** in `/ui` to generate a fresh code and clear the lockout immediately.
+- **Pairing code locked out**: After 6 consecutive wrong pairing codes, authorization is temporarily locked for 5 minutes. Click **重新生成配对码** in `/ui` to generate a fresh code and clear the lockout immediately.
 - **`invalid_target` / `resource mismatch`**: Ensure the client is configured with `https://<host>/mcp` (matching the public URL shown in `/ui`), not `/mcp/<key>` or a different host.
 - **Client stuck on old URL key**: Existing `/mcp/<key>` integrations keep working unchanged; you can migrate to `/mcp` at your own pace and later rotate the legacy key in `/ui` if you want to retire it.

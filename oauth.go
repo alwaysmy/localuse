@@ -383,6 +383,9 @@ func (s *server) oauthBaseURL(r *http.Request) string {
 	}
 	scheme := "http"
 	host := "127.0.0.1:8787"
+	if s.ui != nil && strings.TrimSpace(s.ui.listenAddr) != "" {
+		host = strings.TrimSpace(s.ui.listenAddr)
+	}
 	if r != nil {
 		if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); proto == "https" {
 			scheme = proto

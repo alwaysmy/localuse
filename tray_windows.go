@@ -141,6 +141,7 @@ type trayApp struct {
 	url        string
 	onQuit     func()
 	hwnd       uintptr
+	nidMu      sync.Mutex // guards nid, tunnelOn, and Shell_NotifyIconW calls
 	nid        notifyIconData
 	tunnelOn   bool
 	tunnelOpMu sync.Mutex
@@ -279,6 +280,8 @@ func loadTrayIcon(hInstance uintptr) uintptr {
 }
 
 func (a *trayApp) refreshTip() {
+	a.nidMu.Lock()
+	defer a.nidMu.Unlock()
 	a.setTip()
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&a.nid)))
 }
@@ -293,6 +296,21 @@ func stopTray() {
 	}
 }
 
+func closeTrayWindow(hwnd uintptr) *trayApp {
+	trayMutex.Lock()
+	app := trayAppRef
+	trayAppRef = nil
+	trayHWND = 0
+	trayMutex.Unlock()
+	if app != nil {
+		app.nidMu.Lock()
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&app.nid)))
+		app.nidMu.Unlock()
+	}
+	procDestroyWindow.Call(hwnd)
+	return app
+}
+
 func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	trayMutex.Lock()
 	taskbarMsg := wmTaskbarCreated
@@ -302,7 +320,10 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		app := trayAppRef
 		trayMutex.Unlock()
 		if app != nil {
-			if added, _, nerr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&app.nid))); added == 0 {
+			app.nidMu.Lock()
+			added, _, nerr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&app.nid)))
+			app.nidMu.Unlock()
+			if added == 0 {
 				log.Printf("tray: re-register after TaskbarCreated failed (%v)", nerr)
 			} else {
 				log.Printf("tray: icon restored after TaskbarCreated")
@@ -340,10 +361,7 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				log.Printf("tray: stopped %d running job(s)", n)
 			}
 		case menuQuit:
-			trayMutex.Lock()
-			app := trayAppRef
-			trayMutex.Unlock()
-			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+			app := closeTrayWindow(hwnd)
 			if app != nil && app.onQuit != nil {
 				app.onQuit()
 			}
@@ -351,15 +369,7 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmClose:
-		trayMutex.Lock()
-		app := trayAppRef
-		trayAppRef = nil
-		trayHWND = 0
-		trayMutex.Unlock()
-		if app != nil {
-			procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&app.nid)))
-		}
-		procDestroyWindow.Call(hwnd)
+		closeTrayWindow(hwnd)
 		return 0
 
 	case wmDestroy:
@@ -386,8 +396,13 @@ func showTrayMenu(hwnd uintptr) {
 	appendMenu(menu, mfString, menuRotateKey, "Reset URL key…")
 	appendMenu(menu, mfSeparator, 0, "")
 	label := "Public access: off  (enable)"
-	if app != nil && app.tunnelOn {
-		label = "Public access: ON  (disable)"
+	if app != nil {
+		app.nidMu.Lock()
+		on := app.tunnelOn
+		app.nidMu.Unlock()
+		if on {
+			label = "Public access: ON  (disable)"
+		}
 	}
 	appendMenu(menu, mfString, menuToggleTunnel, label)
 	appendMenu(menu, mfString, menuStopJobs, "Stop all running jobs")
@@ -423,6 +438,8 @@ func clipboardWrite(text string) error {
 // notify shows a tray balloon; failures are irrelevant to the server.
 func (a *trayApp) notify(title, body string) {
 	const nimModify = 1
+	a.nidMu.Lock()
+	defer a.nidMu.Unlock()
 	copy(a.nid.szInfoTitle[:], syscall.StringToUTF16(title))
 	copy(a.nid.szInfo[:], syscall.StringToUTF16(body))
 	a.nid.dwInfoFlags = 0x1                             // NIIF_INFO
@@ -433,6 +450,8 @@ func (a *trayApp) notify(title, body string) {
 
 func (a *trayApp) notifyError(title, body string) {
 	const nimModify = 1
+	a.nidMu.Lock()
+	defer a.nidMu.Unlock()
 	copy(a.nid.szInfoTitle[:], syscall.StringToUTF16(title))
 	copy(a.nid.szInfo[:], syscall.StringToUTF16(body))
 	a.nid.dwInfoFlags = 0x3 // NIIF_ERROR
@@ -470,8 +489,12 @@ func openConsole() {
 // when the tunnel is published, otherwise the loopback one.
 func (a *trayApp) endpointURL() string {
 	key := a.srv.currentKey()
-	if a.tunnelOn && a.srv.ui != nil && a.srv.ui.tunnels != nil {
-		if st := a.srv.ui.tunnels.Status(); st.Enabled && st.PublicURL != "" {
+	if a.srv.ui != nil && a.srv.ui.tunnels != nil {
+		st := a.srv.ui.tunnels.Status()
+		a.nidMu.Lock()
+		a.tunnelOn = st.Enabled
+		a.nidMu.Unlock()
+		if st.Enabled && st.PublicURL != "" {
 			return st.PublicURL + "/mcp/" + key
 		}
 	}
@@ -540,18 +563,24 @@ func toggleTunnel() {
 	}
 	app.tunnelOpMu.Lock()
 	defer app.tunnelOpMu.Unlock()
-	if app.tunnelOn {
+	// Query authoritative tunnel state so toggling stays in sync with /ui.
+	currentlyOn := app.srv.ui.tunnels.Status().Enabled
+	if currentlyOn {
 		if err := app.srv.ui.tunnels.Disable(); err != nil {
 			log.Printf("tray: disable tunnel failed: %v", err)
 			return
 		}
+		app.nidMu.Lock()
 		app.tunnelOn = false
+		app.nidMu.Unlock()
 	} else {
 		if err := app.srv.ui.tunnels.Enable(); err != nil {
 			log.Printf("tray: enable tunnel failed: %v", err)
 			return
 		}
+		app.nidMu.Lock()
 		app.tunnelOn = true
+		app.nidMu.Unlock()
 	}
 	app.refreshTip()
 }
