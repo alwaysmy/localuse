@@ -34,20 +34,22 @@ import (
 // Persisted state lives in .runtime/oauth.json and only ever contains hashes of
 // tokens and authorization codes, never the bearer values themselves.
 const (
-	oauthClientTTL       = 24 * time.Hour
-	oauthCodeTTL         = 120 * time.Second
-	oauthAccessTTL       = 60 * time.Minute
-	oauthRefreshTTL      = 30 * 24 * time.Hour
-	oauthPairingCodeTTL  = 5 * time.Minute
-	oauthPairingMaxFail  = 6
-	oauthPairingLockout  = 5 * time.Minute
-	oauthMaxClients      = 256
-	oauthMaxPending      = 512
-	oauthMaxGrants       = 2048
-	oauthMaxCodes        = 1024
-	oauthMaxRevokedCodes = 4096
-	oauthClientIDPrefix  = "mcp_"
-	oauthCSRFMaxAge      = 10 * time.Minute
+	oauthClientTTL                 = 24 * time.Hour
+	oauthCodeTTL                   = 120 * time.Second
+	oauthAccessTTL                 = 60 * time.Minute
+	oauthRefreshTTL                = 30 * 24 * time.Hour
+	oauthPairingCodeTTL            = 5 * time.Minute
+	oauthPairingMaxFail            = 6
+	oauthPairingLockout            = 5 * time.Minute
+	oauthMaxClients                = 256
+	oauthMaxPending                = 512
+	oauthMaxGrants                 = 2048
+	oauthMaxCodes                  = 1024
+	oauthMaxRevokedCodes           = 4096
+	oauthMaxRevokedRefresh         = 4096
+	oauthMaxRevokedRefreshPerGrant = 128
+	oauthClientIDPrefix            = "mcp_"
+	oauthCSRFMaxAge                = 10 * time.Minute
 )
 
 type oauthClient struct {
@@ -92,15 +94,22 @@ type oauthCode struct {
 	UsedAt        int64  `json:"used_at,omitempty"`
 }
 
+type oauthRevokedRefresh struct {
+	GrantID   string `json:"grant_id"`
+	RotatedAt int64  `json:"rotated_at"`
+	Seq       int64  `json:"seq,omitempty"`
+}
+
 type oauthState struct {
-	Version        int               `json:"version"`
-	Clients        []oauthClient     `json:"clients"`
-	Pending        []oauthPending    `json:"pending"`
-	Codes          []oauthCode       `json:"codes"`
-	Grants         []oauthGrant      `json:"grants"`
-	Revoked        []string          `json:"revoked_codes,omitempty"`
-	RevokedAt      map[string]int64  `json:"revoked_codes_at,omitempty"`
-	RevokedRefresh map[string]string `json:"revoked_refresh,omitempty"`
+	Version          int                            `json:"version"`
+	Clients          []oauthClient                  `json:"clients"`
+	Pending          []oauthPending                 `json:"pending"`
+	Codes            []oauthCode                    `json:"codes"`
+	Grants           []oauthGrant                   `json:"grants"`
+	Revoked          []string                       `json:"revoked_codes,omitempty"`
+	RevokedAt        map[string]int64               `json:"revoked_codes_at,omitempty"`
+	RevokedRefresh   map[string]string              `json:"revoked_refresh,omitempty"`
+	RevokedRefreshAt map[string]oauthRevokedRefresh `json:"revoked_refresh_at,omitempty"`
 }
 
 type oauthStore struct {
@@ -115,11 +124,13 @@ type oauthStore struct {
 	// timestamp when they were consumed so replays are caught even after the
 	// code record is pruned, and eviction is oldest-first (FIFO).
 	revokedCodes map[string]int64
-	// revokedRefresh maps rotated refresh token hashes to the grant ID they
-	// belonged to so replaying a rotated refresh token revokes the entire grant
-	// family (OAuth 2.1 §4.3.1).
-	revokedRefresh map[string]string
-	lastPrunedAt   int64
+	// revokedRefresh maps rotated refresh token hashes to the grant ID and
+	// rotation timestamp/sequence so replaying a rotated refresh token revokes
+	// the entire grant family (OAuth 2.1 §4.3.1), while bounding growth with
+	// per-grant and global oldest-first (FIFO) caps.
+	revokedRefresh    map[string]oauthRevokedRefresh
+	revokedRefreshSeq int64
+	lastPrunedAt      int64
 }
 
 func newOAuthStore(path string) *oauthStore {
@@ -131,7 +142,7 @@ func newOAuthStore(path string) *oauthStore {
 		grants:         map[string]*oauthGrant{},
 		grantsByAccess: map[string]*oauthGrant{},
 		revokedCodes:   map[string]int64{},
-		revokedRefresh: map[string]string{},
+		revokedRefresh: map[string]oauthRevokedRefresh{},
 	}
 	st.load()
 	return st
@@ -154,8 +165,8 @@ func (st *oauthStore) deleteGrantLocked(id string) {
 		}
 		delete(st.grants, id)
 	}
-	for rh, gid := range st.revokedRefresh {
-		if gid == id {
+	for rh, rec := range st.revokedRefresh {
+		if rec.GrantID == id {
 			delete(st.revokedRefresh, rh)
 		}
 	}
@@ -211,9 +222,22 @@ func (st *oauthStore) load() {
 	}
 	for rh, gid := range doc.RevokedRefresh {
 		if _, ok := st.grants[gid]; ok {
-			st.revokedRefresh[rh] = gid
+			st.revokedRefresh[rh] = oauthRevokedRefresh{GrantID: gid, RotatedAt: now}
 		}
 	}
+	for rh, rec := range doc.RevokedRefreshAt {
+		if _, ok := st.grants[rec.GrantID]; !ok {
+			continue
+		}
+		if rec.RotatedAt <= 0 {
+			rec.RotatedAt = now
+		}
+		if rec.Seq > st.revokedRefreshSeq {
+			st.revokedRefreshSeq = rec.Seq
+		}
+		st.revokedRefresh[rh] = rec
+	}
+	st.pruneRevokedRefreshLocked(now)
 }
 
 func (st *oauthStore) saveLocked() {
@@ -247,10 +271,10 @@ func (st *oauthStore) saveLocked() {
 		}
 	}
 	if len(st.revokedRefresh) > 0 {
-		doc.RevokedRefresh = make(map[string]string, len(st.revokedRefresh))
-		for rh, gid := range st.revokedRefresh {
-			if _, ok := st.grants[gid]; ok {
-				doc.RevokedRefresh[rh] = gid
+		doc.RevokedRefreshAt = make(map[string]oauthRevokedRefresh, len(st.revokedRefresh))
+		for rh, rec := range st.revokedRefresh {
+			if _, ok := st.grants[rec.GrantID]; ok {
+				doc.RevokedRefreshAt[rh] = rec
 			}
 		}
 	}
@@ -337,6 +361,70 @@ func (st *oauthStore) pruneLocked() {
 		excess := len(entries) - oauthMaxRevokedCodes
 		for i := 0; i < excess; i++ {
 			delete(st.revokedCodes, entries[i].h)
+		}
+	}
+	st.pruneRevokedRefreshLocked(now)
+}
+
+func (st *oauthStore) recordRevokedRefreshLocked(hash, grantID string, now int64) {
+	st.revokedRefreshSeq++
+	st.revokedRefresh[hash] = oauthRevokedRefresh{
+		GrantID:   grantID,
+		RotatedAt: now,
+		Seq:       st.revokedRefreshSeq,
+	}
+	st.pruneRevokedRefreshLocked(now)
+}
+
+func (st *oauthStore) pruneRevokedRefreshLocked(now int64) {
+	if len(st.revokedRefresh) == 0 {
+		return
+	}
+	refreshSec := int64(oauthRefreshTTL.Seconds())
+	type refreshEntry struct {
+		h   string
+		rec oauthRevokedRefresh
+	}
+	byGrant := make(map[string][]refreshEntry)
+	for h, rec := range st.revokedRefresh {
+		if _, ok := st.grants[rec.GrantID]; !ok {
+			delete(st.revokedRefresh, h)
+			continue
+		}
+		if rec.RotatedAt > 0 && now-rec.RotatedAt > refreshSec {
+			delete(st.revokedRefresh, h)
+			continue
+		}
+		byGrant[rec.GrantID] = append(byGrant[rec.GrantID], refreshEntry{h: h, rec: rec})
+	}
+	less := func(a, b refreshEntry) bool {
+		if a.rec.RotatedAt != b.rec.RotatedAt {
+			return a.rec.RotatedAt < b.rec.RotatedAt
+		}
+		if a.rec.Seq != b.rec.Seq {
+			return a.rec.Seq < b.rec.Seq
+		}
+		return a.h < b.h
+	}
+	for _, entries := range byGrant {
+		if len(entries) <= oauthMaxRevokedRefreshPerGrant {
+			continue
+		}
+		sort.Slice(entries, func(i, j int) bool { return less(entries[i], entries[j]) })
+		excess := len(entries) - oauthMaxRevokedRefreshPerGrant
+		for i := 0; i < excess; i++ {
+			delete(st.revokedRefresh, entries[i].h)
+		}
+	}
+	if len(st.revokedRefresh) > oauthMaxRevokedRefresh {
+		all := make([]refreshEntry, 0, len(st.revokedRefresh))
+		for h, rec := range st.revokedRefresh {
+			all = append(all, refreshEntry{h: h, rec: rec})
+		}
+		sort.Slice(all, func(i, j int) bool { return less(all[i], all[j]) })
+		excess := len(all) - oauthMaxRevokedRefresh
+		for i := 0; i < excess; i++ {
+			delete(st.revokedRefresh, all[i].h)
 		}
 	}
 }
@@ -1142,10 +1230,10 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	defer st.mu.Unlock()
 	st.pruneLocked()
 	now := time.Now().Unix()
-	if revokedGrantID, replayed := st.revokedRefresh[hash]; replayed {
+	if rec, replayed := st.revokedRefresh[hash]; replayed {
 		// OAuth 2.1 §4.3.1: replay of a previously rotated refresh token
 		// revokes the entire grant family immediately.
-		st.deleteGrantLocked(revokedGrantID)
+		st.deleteGrantLocked(rec.GrantID)
 		st.saveLocked()
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token has already been rotated; grant revoked")
 		return
@@ -1176,8 +1264,9 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Rotation: the presented refresh token stops working immediately and is
-	// remembered for reuse detection until the grant expires or is revoked.
-	st.revokedRefresh[hash] = grant.ID
+	// remembered for reuse detection until the grant expires, is revoked, or
+	// ages out past the per-grant/global FIFO cap.
+	st.recordRevokedRefreshLocked(hash, grant.ID, now)
 	if grant.AccessSHA256 != "" {
 		delete(st.grantsByAccess, grant.AccessSHA256)
 	}

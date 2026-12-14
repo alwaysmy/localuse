@@ -1594,3 +1594,72 @@ func TestOAuthAuthorizeInlineRetryAndIssParam(t *testing.T) {
 		t.Fatalf("unexpected redirect query: %v", loc.RawQuery)
 	}
 }
+
+func TestOAuthRevokedRefreshBoundedFIFO(t *testing.T) {
+	s := newOAuthTestServer(t)
+	cid, _, refresh, _, _ := fullOAuthFlow(t, s, "loop")
+
+	// Simulate a buggy client looping refresh rotations beyond the per-grant cap.
+	const totalRotations = oauthMaxRevokedRefreshPerGrant + 25
+	seen := make([]string, 0, totalRotations)
+	current := refresh
+	for i := 0; i < totalRotations; i++ {
+		seen = append(seen, current)
+		rec := oauthRequest(t, s, http.MethodPost, "/oauth/token",
+			[]byte(url.Values{
+				"grant_type":    {"refresh_token"},
+				"refresh_token": {current},
+				"client_id":     {cid},
+			}.Encode()),
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rotation %d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+		var tok map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &tok); err != nil {
+			t.Fatal(err)
+		}
+		current = tok["refresh_token"].(string)
+	}
+
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	count := len(st.revokedRefresh)
+	_, oldestPresent := st.revokedRefresh[hashToken(seen[0])]
+	_, newestPresent := st.revokedRefresh[hashToken(seen[len(seen)-1])]
+	st.mu.Unlock()
+
+	if count != oauthMaxRevokedRefreshPerGrant {
+		t.Fatalf("revokedRefresh count = %d, want capped at %d", count, oauthMaxRevokedRefreshPerGrant)
+	}
+	if oldestPresent {
+		t.Fatal("expected oldest rotated refresh token to be evicted FIFO")
+	}
+	if !newestPresent {
+		t.Fatal("expected most recently rotated refresh token to remain tracked for replay detection")
+	}
+
+	// Replaying the most recently rotated token still revokes the entire grant family.
+	replayRec := oauthRequest(t, s, http.MethodPost, "/oauth/token",
+		[]byte(url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {seen[len(seen)-1]},
+			"client_id":     {cid},
+		}.Encode()),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if replayRec.Code != http.StatusBadRequest {
+		t.Fatalf("replay of recent rotated token = %d, want 400", replayRec.Code)
+	}
+
+	// Current refresh token is now revoked as well.
+	afterRec := oauthRequest(t, s, http.MethodPost, "/oauth/token",
+		[]byte(url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {current},
+			"client_id":     {cid},
+		}.Encode()),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if afterRec.Code != http.StatusBadRequest {
+		t.Fatalf("current refresh token after replay revocation = %d, want 400", afterRec.Code)
+	}
+}
