@@ -39,6 +39,10 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/settings", u.handleSettings)
 	mux.HandleFunc("/ui/api/endpoint", u.handleEndpoint)
 	mux.HandleFunc("/ui/api/key/rotate", u.handleRotateKey)
+	mux.HandleFunc("/ui/api/oauth/pairing", u.handleOAuthPairing)
+	mux.HandleFunc("/ui/api/oauth/grants", u.handleOAuthGrants)
+	mux.HandleFunc("/ui/api/oauth/clients", u.handleOAuthClients)
+	mux.HandleFunc("/ui/api/oauth/revoke", u.handleOAuthRevoke)
 }
 
 type uiProfile struct {
@@ -82,6 +86,7 @@ type uiState struct {
 	EffectivePublicURL string           `json:"effective_public_url"`
 	EffectiveBlobURL   string           `json:"effective_blob_url"`
 	CardTools          []string         `json:"card_tools"`
+	OAuthEndpoint      string           `json:"oauth_endpoint"`
 }
 
 type uiTool struct {
@@ -123,6 +128,7 @@ func (u *localUI) state() uiState {
 		EffectivePublicURL: s.publicBaseURL(),
 		EffectiveBlobURL:   s.blobBaseURL(),
 		CardTools:          s.settings.cardTools(),
+		OAuthEndpoint:      s.oauthBaseURL(nil) + "/mcp",
 		Shell:              s.shell,
 		KeyMasked:          maskKey(s.currentKey()),
 	}

@@ -453,6 +453,40 @@ const uiPageHTML = `<!doctype html>
         </section>
 
         <section class="card">
+          <div class="card-h"><h2>OAuth 接入（MCP Authorization）</h2><span class="muted">.runtime/oauth.json</span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
+            <div class="row" style="justify-content:space-between;align-items:flex-start">
+              <div>
+                <div class="muted" style="margin-bottom:6px">当前 6 位配对码（有效期约 5 分钟，提交后即失效）</div>
+                <div class="row" style="gap:12px">
+                  <code id="oauth-pairing-code" style="font-size:26px;letter-spacing:8px;padding:6px 14px">—</code>
+                  <span class="badge badge-off" id="oauth-pairing-countdown">—</span>
+                </div>
+                <div class="muted" id="oauth-pairing-hint" style="margin-top:6px">在授权页输入此码即可批准客户端；重新生成会立即轮换。</div>
+              </div>
+              <div class="row">
+                <button class="btn btn-sm" id="btn-oauth-regenerate">重新生成配对码</button>
+                <button class="btn btn-ghost btn-sm" id="btn-oauth-copy-endpoint">复制 OAuth MCP 地址</button>
+              </div>
+            </div>
+            <div class="row" style="justify-content:space-between">
+              <div>
+                <div class="muted" style="margin-bottom:6px">OAuth MCP 端点</div>
+                <code id="oauth-endpoint">—</code>
+              </div>
+              <div class="muted" style="max-width:340px;text-align:right">支持 RFC 7591 动态注册、PKCE S256、6 位配对码授权与刷新令牌轮换。</div>
+            </div>
+            <div>
+              <div class="muted" style="margin-bottom:6px">已授权的 OAuth 客户端 / 授权</div>
+              <table class="tbl" id="oauth-grants">
+                <thead><tr><th>客户端</th><th>授权时间</th><th>最近使用</th><th>刷新令牌到期</th><th class="col-actions"></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
           <div class="card-h"><h2>访问密钥</h2><span class="muted">.runtime/secret.key</span></div>
           <div class="card-b">
             <div class="row" style="justify-content:space-between">
@@ -636,6 +670,7 @@ function switchView(name) {
   $('crumb-group').textContent = VIEW_META[name][0];
   $('crumb-title').textContent = VIEW_META[name][1];
   try { localStorage.setItem('ui-view', name); } catch (e) {}
+  if (name === 'overview') { loadOAuth(); }
 }
 
 var THEMES = ['auto', 'light', 'dark'];
@@ -750,6 +785,7 @@ function render(s) {
 
   renderConnection(s, tunnel, net, media);
   $('key-masked').textContent = s.key_masked || '—';
+  if (s.oauth_endpoint && $('oauth-endpoint')) { $('oauth-endpoint').textContent = s.oauth_endpoint; }
   renderAgents(s.profile_details || []);
   renderWorkspaces(s.workspaces || []);
   renderTools(s.tools || []);
@@ -1244,6 +1280,120 @@ function rotateKey() {
     .then(function (res) { if (res.state) { render(res.state); } });
 }
 
+function fmtRemain(sec) {
+  if (sec <= 0) { return '已过期'; }
+  var m = Math.floor(sec / 60);
+  var s = sec % 60;
+  return (m > 0 ? m + ' 分 ' : '') + s + ' 秒';
+}
+
+function renderOAuthPairing(p) {
+  var codeEl = $('oauth-pairing-code');
+  var cdEl = $('oauth-pairing-countdown');
+  var hintEl = $('oauth-pairing-hint');
+  if (!codeEl || !p) { return; }
+  if (p.locked) {
+    codeEl.textContent = '—';
+    cdEl.textContent = '已锁定';
+    cdEl.className = 'badge badge-off';
+    hintEl.textContent = '连续输错次数过多，配对码已锁定；点击「重新生成配对码」解除并轮换。';
+    return;
+  }
+  codeEl.textContent = p.code || '—';
+  cdEl.textContent = fmtRemain(p.expires_in_sec || 0);
+  cdEl.className = 'badge ' + ((p.expires_in_sec || 0) > 0 ? 'badge-on' : 'badge-off');
+  if (p.remaining_tries !== undefined && p.remaining_tries < 6) {
+    hintEl.textContent = '剩余尝试次数：' + p.remaining_tries + '（输错过多会自动锁定）。';
+  } else {
+    hintEl.textContent = '在授权页输入此码即可批准客户端；提交后立即失效并自动轮换。';
+  }
+}
+
+function fmtUnix(sec) {
+  if (!sec) { return '—'; }
+  var d = new Date(sec * 1000);
+  try { return d.toLocaleString(); } catch (e) { return String(sec); }
+}
+
+function renderOAuthGrants(list) {
+  var body = $('oauth-grants').querySelector('tbody');
+  body.replaceChildren();
+  if (!list || !list.length) {
+    var tr = el('tr');
+    var td = el('td', '暂无已授权的 OAuth 客户端', 'muted');
+    td.colSpan = 5;
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+  list.forEach(function (g) {
+    var tr = el('tr');
+    tr.appendChild(el('td', (g.client_name || g.client_id || '—'), 't-name'));
+    tr.appendChild(el('td', fmtUnix(g.created_at)));
+    tr.appendChild(el('td', fmtUnix(g.last_used_at)));
+    tr.appendChild(el('td', fmtUnix(g.refresh_expires_at)));
+    var act = el('td', null, 'col-actions');
+    var btn = el('button', '撤销', 'btn btn-danger btn-sm');
+    btn.onclick = function () {
+      if (!confirm('确认撤销该 OAuth 客户端的授权？')) { return; }
+      fetch('/ui/api/oauth/revoke', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ id: g.id }) })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res.ok) { renderOAuthGrants(res.grants || []); loadOAuthPairing(); }
+        });
+    };
+    act.appendChild(btn);
+    tr.appendChild(act);
+    body.appendChild(tr);
+  });
+}
+
+function loadOAuthPairing() {
+  fetch('/ui/api/oauth/pairing')
+    .then(function (r) { return r.json(); })
+    .then(renderOAuthPairing)
+    .catch(function () {});
+}
+
+function loadOAuthGrants() {
+  fetch('/ui/api/oauth/grants')
+    .then(function (r) { return r.json(); })
+    .then(function (res) { if (res && res.ok) { renderOAuthGrants(res.grants || []); } })
+    .catch(function () {});
+}
+
+function loadOAuth() {
+  loadOAuthPairing();
+  loadOAuthGrants();
+  fetch('/ui/api/state')
+    .then(function (r) { return r.json(); })
+    .then(function (s) {
+      if (s.oauth_endpoint) { $('oauth-endpoint').textContent = s.oauth_endpoint; }
+    })
+    .catch(function () {});
+}
+
+function regenerateOAuthPairing() {
+  fetch('/ui/api/oauth/pairing', { method: 'POST', headers: UI_HEADERS })
+    .then(function (r) { return r.json(); })
+    .then(function (p) { if (p && p.ok) { renderOAuthPairing(p); } })
+    .catch(function () {});
+}
+
+function copyOAuthEndpoint() {
+  var url = $('oauth-endpoint').textContent || '';
+  if (!url || url === '—') { return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(function () {
+      var b = $('btn-oauth-copy-endpoint');
+      b.textContent = '已复制';
+      setTimeout(function () { b.textContent = '复制 OAuth MCP 地址'; }, 1500);
+    });
+  } else {
+    prompt('OAuth MCP endpoint:', url);
+  }
+}
+
 // ---- Wire events ----
 document.querySelectorAll('.nav-item').forEach(function (b) {
   b.onclick = function () { switchView(b.getAttribute('data-view')); };
@@ -1258,6 +1408,8 @@ $('funnel-toggle').onchange = function () {
 };
 $('btn-copy').onclick = copyEndpoint;
 $('btn-rotate').onclick = rotateKey;
+$('btn-oauth-regenerate').onclick = regenerateOAuthPairing;
+$('btn-oauth-copy-endpoint').onclick = copyOAuthEndpoint;
 $('btn-theme').onclick = cycleTheme;
 $('btn-magpie-refresh').onclick = function () { loadMagpieModels(true); };
 $('btn-profile-new').onclick = function () { openProfileModal(null); };
@@ -1358,7 +1510,9 @@ try {
 } catch (e) {}
 refresh();
 loadMagpieModels(false);
+loadOAuth();
 setInterval(refresh, 5000);
+setInterval(loadOAuthPairing, 5000);
 </script>
 </body>
 </html>`

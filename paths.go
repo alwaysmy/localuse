@@ -204,6 +204,7 @@ func protectedPaths(s *server) []string {
 	candidates := []string{
 		filepath.Clean(s.keyPath),
 		filepath.Clean(s.clientsPath),
+		filepath.Clean(s.oauthPath),
 		filepath.Clean(s.auditPath),
 	}
 	if s.jobs != nil {

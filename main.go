@@ -40,6 +40,7 @@ type config struct {
 	listen         string
 	keyFile        string
 	clientsFile    string
+	oauthFile      string
 	auditPath      string
 	logFile        string
 	maxBody        int64
@@ -64,6 +65,11 @@ type server struct {
 	key           string
 	keyPath       string
 	clientsPath   string
+	oauthPath     string
+	oauthMu       sync.Mutex
+	oauth         *oauthStore
+	pairingMu     sync.Mutex
+	pairing       *oauthPairing
 	auditPath     string
 	logPath       string
 	maxBody       int64
@@ -97,6 +103,7 @@ func main() {
 	flag.StringVar(&cfg.listen, "listen", "127.0.0.1:8787", "listen address")
 	flag.StringVar(&cfg.keyFile, "key-file", filepath.Join(".runtime", "secret.key"), "path to the bearer key file (created if missing)")
 	flag.StringVar(&cfg.clientsFile, "clients", "", "optional JSON file with named MCP client token verifiers")
+	flag.StringVar(&cfg.oauthFile, "oauth", filepath.Join(".runtime", "oauth.json"), "path to the persisted OAuth state (registered clients and hashed grants)")
 	flag.StringVar(&cfg.auditPath, "audit", filepath.Join(".runtime", "audit.jsonl"), "path to the JSONL audit log")
 	flag.StringVar(&cfg.logFile, "log", filepath.Join(".runtime", "localuse.log"), "path to the runtime log file (empty disables file logging)")
 	flag.Int64Var(&maxBodyMB, "max-body-mb", 16, "maximum request body size in MiB")
@@ -174,6 +181,9 @@ func main() {
 			log.Printf("named MCP clients unavailable: check the configured verifier file")
 		}
 	}
+	if abs, absErr := filepath.Abs(cfg.oauthFile); absErr == nil {
+		cfg.oauthFile = resolveExisting(abs)
+	}
 	if abs, absErr := filepath.Abs(cfg.auditPath); absErr == nil {
 		cfg.auditPath = resolveExisting(abs)
 	}
@@ -230,6 +240,8 @@ func main() {
 		key:         key,
 		keyPath:     cfg.keyFile,
 		clientsPath: cfg.clientsFile,
+		oauthPath:   cfg.oauthFile,
+		oauth:       newOAuthStore(cfg.oauthFile),
 		auditPath:   cfg.auditPath,
 		logPath:     cfg.logFile,
 		maxBody:     cfg.maxBody,
@@ -332,7 +344,28 @@ func setupLogging(path string) (func(), error) {
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("/mcp/", s.handleMCP)
+	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+		s.handleOAuthProtectedResource(w, r, "")
+	})
+	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", func(w http.ResponseWriter, r *http.Request) {
+		s.handleOAuthProtectedResource(w, r, "/mcp")
+	})
+	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
+	mux.HandleFunc("/oauth/register", s.handleOAuthRegister)
+	mux.HandleFunc("/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			s.handleOAuthAuthorizeGET(w, r)
+		case http.MethodPost:
+			s.handleOAuthAuthorizePOST(w, r)
+		default:
+			writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
+		}
+	})
+	mux.HandleFunc("/oauth/token", s.handleOAuthToken)
+	mux.HandleFunc("/oauth/revoke", s.handleOAuthRevoke)
 	mux.HandleFunc("/blob/", s.handleBlob)
 	mux.HandleFunc("/favicon.ico", s.handleIcon("image/x-icon", func() []byte { ensureIcons(); return iconICO32 }))
 	mux.HandleFunc("/icon.png", s.handleIcon("image/png", func() []byte { ensureIcons(); return iconPNG128 }))
@@ -486,14 +519,64 @@ func isLoopbackRequest(r *http.Request) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
-	if !strings.HasPrefix(r.URL.Path, "/mcp/") {
-		http.NotFound(w, r)
-		return
+// bearerToken extracts the credential from an Authorization: Bearer header.
+func bearerToken(r *http.Request) string {
+	header := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(header) < 7 || !strings.EqualFold(header[:7], "Bearer ") {
+		return ""
 	}
-	clientID, ok := s.authenticateMCP(strings.TrimPrefix(r.URL.Path, "/mcp/"))
-	if !ok {
-		http.NotFound(w, r)
+	token := strings.TrimSpace(header[7:])
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return ""
+	}
+	return token
+}
+
+// writeBearerChallenge answers 401 with the RFC 9728 resource metadata pointer.
+func (s *server) writeBearerChallenge(w http.ResponseWriter, r *http.Request) {
+	metadata := s.oauthBaseURL(r) + "/.well-known/oauth-protected-resource"
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+metadata+`"`)
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(rpcResponse{
+		JSONRPC: "2.0",
+		Error:   &rpcError{Code: -32001, Message: "unauthorized: provide a valid OAuth bearer token"},
+	})
+}
+
+// handleMCP authenticates an MCP request. Two credential domains coexist:
+//   - /mcp/<key>: legacy URL path key (and named client tokens)
+//   - /mcp + Authorization: Bearer <OAuth access token>
+//
+// /mcp/<key> keeps its historical 404 for a wrong key so the existence of the
+// endpoint is not advertised. /mcp without a valid bearer answers 401 with the
+// RFC 9728 resource metadata pointer, the discovery entry point for clients.
+func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	clientID := ""
+	authorized := false
+	if path == "/mcp" {
+		if id, ok := s.authenticateMCP(bearerToken(r)); ok {
+			clientID, authorized = id, true
+		}
+	} else if strings.HasPrefix(path, "/mcp/") {
+		if id, ok := s.authenticateMCP(strings.TrimPrefix(path, "/mcp/")); ok {
+			clientID, authorized = id, true
+		}
+	}
+	if !authorized {
+		if strings.HasPrefix(path, "/mcp/") {
+			// Preserve the historical behavior for URL-key clients: an
+			// unknown key looks like a missing endpoint.
+			http.NotFound(w, r)
+			return
+		}
+		if bearerToken(r) != "" {
+			s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "unauthorized"})
+		} else {
+			s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "authorization_required"})
+		}
+		s.writeBearerChallenge(w, r)
 		return
 	}
 	r = r.WithContext(withClient(r.Context(), clientID))
