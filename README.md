@@ -98,8 +98,11 @@ Defaults: listen `127.0.0.1:8787`, key `.runtime\secret.key`, audit
 `.runtime\audit.jsonl`, job output `.runtime\jobs\`, runtime log
 `.runtime\localuse.log`.
 
-The MCP endpoint is `http://127.0.0.1:8787/mcp/<key>`. The operator console is
-`http://127.0.0.1:8787/ui` (loopback only, never reachable through the tunnel).
+The MCP endpoints are:
+- **OAuth 2.1 (recommended):** `http://127.0.0.1:8787/mcp` (or `https://<host>/mcp` via tunnel), using RFC 9728/8414 discovery, Dynamic Client Registration, PKCE `S256`, and the 6-digit pairing code shown in `/ui`. See [docs/OAUTH_SETUP.md](docs/OAUTH_SETUP.md).
+- **Legacy URL key:** `http://127.0.0.1:8787/mcp/<key>` (coexists with OAuth; credential domains are strictly isolated).
+
+The operator console is `http://127.0.0.1:8787/ui` (loopback only, never reachable through the tunnel).
 
 ## Publish
 

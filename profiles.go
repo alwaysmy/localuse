@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // profile describes one local CLI agent backend configuration.
@@ -282,9 +283,21 @@ func (s *server) profileList() []*profile {
 	return out
 }
 
+var (
+	backendAvailMu    sync.Mutex
+	backendAvailCache = map[string]backendAvailEntry{}
+)
+
+type backendAvailEntry struct {
+	ok        bool
+	checkedAt time.Time
+}
+
+const backendAvailTTL = 60 * time.Second
+
 // backendAvailable checks whether the backend executable for a profile can be
-// found on PATH. For pi, look up "pi"; for opencode/openchamber, look up
-// "opencode"; etc. The mapping is derived from command[0].
+// found on PATH. Results are cached briefly so /ui/api/state polling does not
+// scan PATH on every 5s tick.
 func backendAvailable(p *profile) bool {
 	if len(p.Command) == 0 {
 		return false
@@ -298,6 +311,19 @@ func backendAvailable(p *profile) bool {
 	cmd0 = strings.TrimSuffix(cmd0, ".exe")
 	cmd0 = strings.TrimSuffix(cmd0, ".cmd")
 	cmd0 = strings.TrimSuffix(cmd0, ".ps1")
+
+	now := time.Now()
+	backendAvailMu.Lock()
+	if e, ok := backendAvailCache[cmd0]; ok && now.Sub(e.checkedAt) < backendAvailTTL {
+		backendAvailMu.Unlock()
+		return e.ok
+	}
+	backendAvailMu.Unlock()
+
 	_, err := exec.LookPath(cmd0)
-	return err == nil
+	ok := err == nil
+	backendAvailMu.Lock()
+	backendAvailCache[cmd0] = backendAvailEntry{ok: ok, checkedAt: now}
+	backendAvailMu.Unlock()
+	return ok
 }

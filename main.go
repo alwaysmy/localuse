@@ -294,7 +294,7 @@ func main() {
 
 	consoleURL := fmt.Sprintf("http://%s/ui", cfg.listen)
 	if cfg.tray {
-		go runTray(s, consoleURL)
+		go runTray(s, consoleURL, stop)
 	}
 
 	log.Printf("[%s] version=%s roots=%v", serverName, serverVersion, cfg.roots)

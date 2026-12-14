@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -135,18 +137,20 @@ var (
 )
 
 type trayApp struct {
-	srv      *server
-	url      string
-	hwnd     uintptr
-	nid      notifyIconData
-	tunnelOn bool
+	srv        *server
+	url        string
+	onQuit     func()
+	hwnd       uintptr
+	nid        notifyIconData
+	tunnelOn   bool
+	tunnelOpMu sync.Mutex
 }
 
 // runTray creates the icon and pumps messages until stopTray is called. It is
 // safe to call when no taskbar exists: the icon simply fails to appear and the
 // server keeps running.
-func runTray(s *server, consoleURL string) {
-	app := &trayApp{srv: s, url: consoleURL}
+func runTray(s *server, consoleURL string, onQuit func()) {
+	app := &trayApp{srv: s, url: consoleURL, onQuit: onQuit}
 	if s.ui != nil && s.ui.tunnels != nil {
 		if st := s.ui.tunnels.Status(); st.Enabled {
 			app.tunnelOn = true
@@ -210,6 +214,10 @@ func runTray(s *server, consoleURL string) {
 
 	if added, _, nerr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&app.nid))); added == 0 {
 		log.Printf("tray: Shell_NotifyIcon failed (%v); continuing without a tray icon", nerr)
+		trayMutex.Lock()
+		trayAppRef = nil
+		trayHWND = 0
+		trayMutex.Unlock()
 		procDestroyWindow.Call(hwnd)
 		return
 	}
@@ -318,11 +326,11 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		case menuOpenConsole:
 			openConsole()
 		case menuCopyURL:
-			copyEndpoint()
+			go copyEndpoint()
 		case menuRotateKey:
 			confirmRotateKey(hwnd)
 		case menuToggleTunnel:
-			toggleTunnel()
+			go toggleTunnel()
 		case menuStopJobs:
 			trayMutex.Lock()
 			app := trayAppRef
@@ -332,7 +340,13 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				log.Printf("tray: stopped %d running job(s)", n)
 			}
 		case menuQuit:
-			procDestroyWindow.Call(hwnd)
+			trayMutex.Lock()
+			app := trayAppRef
+			trayMutex.Unlock()
+			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+			if app != nil && app.onQuit != nil {
+				app.onQuit()
+			}
 		}
 		return 0
 
@@ -396,7 +410,9 @@ func showTrayMenu(hwnd uintptr) {
 // being copied is an ASCII MCP URL, so the console code page does not matter,
 // and this avoids an unsafe uintptr-to-pointer conversion for GlobalLock.
 func clipboardWrite(text string) error {
-	cmd := hiddenCmd(nil, "clip")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := hiddenCmd(ctx, "clip")
 	cmd.Stdin = strings.NewReader(text)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("clip.exe: %w", err)
@@ -444,7 +460,10 @@ func openConsole() {
 	}
 	// rundll32 avoids flashing a console window, which `cmd /c start` would;
 	// hiddenCmd is belt and braces if rundll32 ever needs a console.
-	_ = hiddenCmd(nil, "rundll32", "url.dll,FileProtocolHandler", url).Start()
+	cmd := hiddenCmd(nil, "rundll32", "url.dll,FileProtocolHandler", url)
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+	}
 }
 
 // endpointURL is the address a client should be registered with: the public one
@@ -519,6 +538,8 @@ func toggleTunnel() {
 	if app == nil || app.srv == nil || app.srv.ui == nil || app.srv.ui.tunnels == nil {
 		return
 	}
+	app.tunnelOpMu.Lock()
+	defer app.tunnelOpMu.Unlock()
 	if app.tunnelOn {
 		if err := app.srv.ui.tunnels.Disable(); err != nil {
 			log.Printf("tray: disable tunnel failed: %v", err)

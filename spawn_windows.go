@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"os/exec"
+	"time"
 )
 
 // hiddenCmd is exec.CommandContext with the console suppressed on Windows.
@@ -21,5 +22,6 @@ func hiddenCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = sysProcAttr()
+	cmd.WaitDelay = 3 * time.Second
 	return cmd
 }

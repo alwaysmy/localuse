@@ -93,37 +93,70 @@ type oauthCode struct {
 }
 
 type oauthState struct {
-	Version int            `json:"version"`
-	Clients []oauthClient  `json:"clients"`
-	Pending []oauthPending `json:"pending"`
-	Codes   []oauthCode    `json:"codes"`
-	Grants  []oauthGrant   `json:"grants"`
-	Revoked []string       `json:"revoked_codes,omitempty"`
+	Version   int              `json:"version"`
+	Clients   []oauthClient    `json:"clients"`
+	Pending   []oauthPending   `json:"pending"`
+	Codes     []oauthCode      `json:"codes"`
+	Grants    []oauthGrant     `json:"grants"`
+	Revoked   []string         `json:"revoked_codes,omitempty"`
+	RevokedAt map[string]int64 `json:"revoked_codes_at,omitempty"`
 }
 
 type oauthStore struct {
-	mu      sync.Mutex
-	file    string
-	clients map[string]*oauthClient
-	pending map[string]*oauthPending
-	codes   map[string]*oauthCode
-	grants  map[string]*oauthGrant
-	// revokedCodes remembers hashes of consumed authorization codes so a
-	// replay is still recognized after the code record itself is pruned.
-	revokedCodes map[string]bool
+	mu             sync.Mutex
+	file           string
+	clients        map[string]*oauthClient
+	pending        map[string]*oauthPending
+	codes          map[string]*oauthCode
+	grants         map[string]*oauthGrant
+	grantsByAccess map[string]*oauthGrant
+	// revokedCodes maps consumed authorization code hashes to the unix
+	// timestamp when they were consumed so replays are caught even after the
+	// code record is pruned, and eviction is oldest-first (FIFO).
+	revokedCodes map[string]int64
+	lastPrunedAt int64
 }
 
 func newOAuthStore(path string) *oauthStore {
 	st := &oauthStore{
-		file:         path,
-		clients:      map[string]*oauthClient{},
-		pending:      map[string]*oauthPending{},
-		codes:        map[string]*oauthCode{},
-		grants:       map[string]*oauthGrant{},
-		revokedCodes: map[string]bool{},
+		file:           path,
+		clients:        map[string]*oauthClient{},
+		pending:        map[string]*oauthPending{},
+		codes:          map[string]*oauthCode{},
+		grants:         map[string]*oauthGrant{},
+		grantsByAccess: map[string]*oauthGrant{},
+		revokedCodes:   map[string]int64{},
 	}
 	st.load()
 	return st
+}
+
+func (st *oauthStore) putGrantLocked(g *oauthGrant) {
+	if old, ok := st.grants[g.ID]; ok && old.AccessSHA256 != "" && old.AccessSHA256 != g.AccessSHA256 {
+		delete(st.grantsByAccess, old.AccessSHA256)
+	}
+	st.grants[g.ID] = g
+	if g.AccessSHA256 != "" {
+		st.grantsByAccess[g.AccessSHA256] = g
+	}
+}
+
+func (st *oauthStore) deleteGrantLocked(id string) {
+	if g, ok := st.grants[id]; ok {
+		if g.AccessSHA256 != "" {
+			delete(st.grantsByAccess, g.AccessSHA256)
+		}
+		delete(st.grants, id)
+	}
+}
+
+func (st *oauthStore) clientHasActiveGrantLocked(clientID string, now int64) bool {
+	for _, g := range st.grants {
+		if g.ClientID == clientID && g.RefreshExpires() > now {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *oauthStore) load() {
@@ -153,10 +186,17 @@ func (st *oauthStore) load() {
 	}
 	for i := range doc.Grants {
 		g := doc.Grants[i]
-		st.grants[g.ID] = &g
+		st.putGrantLocked(&g)
 	}
+	now := time.Now().Unix()
 	for _, h := range doc.Revoked {
-		st.revokedCodes[h] = true
+		st.revokedCodes[h] = now
+	}
+	for h, ts := range doc.RevokedAt {
+		if ts <= 0 {
+			ts = now
+		}
+		st.revokedCodes[h] = ts
 	}
 }
 
@@ -184,10 +224,12 @@ func (st *oauthStore) saveLocked() {
 		doc.Grants = append(doc.Grants, *g)
 	}
 	sort.Slice(doc.Grants, func(i, j int) bool { return doc.Grants[i].CreatedAt < doc.Grants[j].CreatedAt })
-	for h := range st.revokedCodes {
-		doc.Revoked = append(doc.Revoked, h)
+	if len(st.revokedCodes) > 0 {
+		doc.RevokedAt = make(map[string]int64, len(st.revokedCodes))
+		for h, ts := range st.revokedCodes {
+			doc.RevokedAt[h] = ts
+		}
 	}
-	sort.Strings(doc.Revoked)
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return
@@ -198,12 +240,22 @@ func (st *oauthStore) saveLocked() {
 	_ = os.Chmod(st.file, 0o600)
 }
 
+// pruneThrottledLocked runs pruneLocked at most once per minInterval. Caller holds mu.
+func (st *oauthStore) pruneThrottledLocked(minInterval time.Duration) {
+	now := time.Now().Unix()
+	if st.lastPrunedAt > 0 && now-st.lastPrunedAt < int64(minInterval.Seconds()) {
+		return
+	}
+	st.pruneLocked()
+}
+
 // pruneLocked drops expired records and caps memory growth. Caller holds mu.
 func (st *oauthStore) pruneLocked() {
 	now := time.Now().Unix()
+	st.lastPrunedAt = now
 	for id, g := range st.grants {
 		if g.RefreshExpires() <= now {
-			delete(st.grants, id)
+			st.deleteGrantLocked(id)
 		}
 	}
 	activeClients := make(map[string]bool, len(st.grants))
@@ -235,10 +287,32 @@ func (st *oauthStore) pruneLocked() {
 			}
 		}
 	}
-	for len(st.revokedCodes) > oauthMaxRevokedCodes {
-		for h := range st.revokedCodes {
+	// Drop revoked code hashes older than the refresh token lifetime; any grant
+	// issued from them has already expired.
+	refreshSec := int64(oauthRefreshTTL.Seconds())
+	for h, ts := range st.revokedCodes {
+		if ts > 0 && now-ts > refreshSec {
 			delete(st.revokedCodes, h)
-			break
+		}
+	}
+	if len(st.revokedCodes) > oauthMaxRevokedCodes {
+		type revEntry struct {
+			h  string
+			ts int64
+		}
+		entries := make([]revEntry, 0, len(st.revokedCodes))
+		for h, ts := range st.revokedCodes {
+			entries = append(entries, revEntry{h: h, ts: ts})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].ts != entries[j].ts {
+				return entries[i].ts < entries[j].ts
+			}
+			return entries[i].h < entries[j].h
+		})
+		excess := len(entries) - oauthMaxRevokedCodes
+		for i := 0; i < excess; i++ {
+			delete(st.revokedCodes, entries[i].h)
 		}
 	}
 }
@@ -449,17 +523,8 @@ func (s *server) oauthClientValidLocked(clientID, redirectURI string) (*oauthCli
 		return nil, false
 	}
 	now := time.Now().Unix()
-	if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) {
-		hasActiveGrant := false
-		for _, g := range st.grants {
-			if g.ClientID == clientID && g.RefreshesAt > now {
-				hasActiveGrant = true
-				break
-			}
-		}
-		if !hasActiveGrant {
-			return nil, false
-		}
+	if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) && !st.clientHasActiveGrantLocked(clientID, now) {
+		return nil, false
 	}
 	for _, u := range c.RedirectURI {
 		if u == redirectURI {
@@ -873,16 +938,16 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	st.pruneLocked()
 	now := time.Now().Unix()
 	rec, ok := st.codes[hash]
-	if (ok && rec.UsedAt > 0) || st.revokedCodes[hash] {
+	if (ok && rec.UsedAt > 0) || st.revokedCodes[hash] > 0 {
 		// Replay of a consumed authorization code: revoke every token issued
 		// from it (OAuth 2.1 / RFC 6749 §4.1.2), even if the code record has
 		// already expired and been pruned from st.codes.
 		if ok && rec.GrantID != "" {
-			delete(st.grants, rec.GrantID)
+			st.deleteGrantLocked(rec.GrantID)
 		}
 		for id, g := range st.grants {
 			if g.CodeHash == hash {
-				delete(st.grants, id)
+				st.deleteGrantLocked(id)
 			}
 		}
 		st.saveLocked()
@@ -929,7 +994,7 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.UsedAt = now
 	rec.GrantID = grantID
-	st.grants[grantID] = &oauthGrant{
+	st.putGrantLocked(&oauthGrant{
 		ID:              grantID,
 		ClientID:        rec.ClientID,
 		RefreshSHA256:   hashToken(refresh),
@@ -939,8 +1004,8 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		AccessSHA256:    hashToken(access),
 		AccessExpiresAt: now + int64(oauthAccessTTL.Seconds()),
 		CodeHash:        hash,
-	}
-	st.revokedCodes[hash] = true
+	})
+	st.revokedCodes[hash] = now
 	st.saveLocked()
 
 	writeOAuthJSON(w, http.StatusOK, map[string]any{
@@ -991,11 +1056,15 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Rotation: the presented refresh token stops working immediately.
+	if grant.AccessSHA256 != "" {
+		delete(st.grantsByAccess, grant.AccessSHA256)
+	}
 	grant.AccessSHA256 = hashToken(access)
 	grant.AccessExpiresAt = now + int64(oauthAccessTTL.Seconds())
 	grant.RefreshSHA256 = hashToken(newRefresh)
 	grant.RefreshesAt = now + int64(oauthRefreshTTL.Seconds())
 	grant.LastUsedAt = now
+	st.putGrantLocked(grant)
 	st.saveLocked()
 	writeOAuthJSON(w, http.StatusOK, map[string]any{
 		"access_token":  access,
@@ -1036,7 +1105,7 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	for id, g := range st.grants {
 		if subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 ||
 			subtle.ConstantTimeCompare([]byte(g.RefreshSHA256), []byte(hash)) == 1 {
-			delete(st.grants, id)
+			st.deleteGrantLocked(id)
 			changed = true
 			break
 		}
@@ -1052,7 +1121,9 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 // ---- MCP bearer authentication ---------------------------------------------
 
 // oauthAuthenticateBearer resolves the client ID for an MCP request's OAuth
-// bearer token and records its LastUsedAt timestamp.
+// bearer token in O(1) via grantsByAccess and records LastUsedAt in memory
+// (deliberately avoiding a disk write on every MCP RPC; LastUsedAt is persisted
+// on the next state-changing save).
 func (s *server) oauthAuthenticateBearer(token string) (string, bool) {
 	if token == "" || s.oauthStoreRef() == nil || strings.ContainsAny(token, " \t\r\n") {
 		return "", false
@@ -1061,13 +1132,13 @@ func (s *server) oauthAuthenticateBearer(token string) (string, bool) {
 	st := s.oauthStoreRef()
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.pruneLocked()
+	st.pruneThrottledLocked(30 * time.Second)
 	now := time.Now().Unix()
-	for _, g := range st.grants {
-		if g.AccessSHA256 != "" && subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 && g.AccessExpiresAt > now {
-			g.LastUsedAt = now
-			return g.ClientID, true
-		}
+	if g := st.grantsByAccess[hash]; g != nil &&
+		subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 &&
+		g.AccessExpiresAt > now {
+		g.LastUsedAt = now
+		return g.ClientID, true
 	}
 	return "", false
 }
@@ -1148,7 +1219,7 @@ func (s *server) revokeOAuthGrant(id string) bool {
 	if _, ok := st.grants[id]; !ok {
 		return false
 	}
-	delete(st.grants, id)
+	st.deleteGrantLocked(id)
 	st.saveLocked()
 	return true
 }

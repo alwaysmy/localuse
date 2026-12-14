@@ -1325,3 +1325,79 @@ func TestOAuthBearerUpdatesLastUsedAt(t *testing.T) {
 		t.Fatalf("expected LastUsedAt updated on bearer auth, got %+v", summaries)
 	}
 }
+
+func TestOAuthPKCEVerifierRejectsInvalidCharsAndLengths(t *testing.T) {
+	cases := []struct {
+		name string
+		v    string
+		want bool
+	}{
+		{"valid_unreserved", "aB3.dE6~gH9-jK2_mN5.pQ8~rS1-tU4_vW7.xY0~zA2345", true},
+		{"illegal_bang", "aB3!dE6~gH9-jK2_mN5.pQ8~rS1-tU4_vW7.xY0~zA2345", false},
+		{"illegal_at", "aB3@dE6~gH9-jK2_mN5.pQ8~rS1-tU4_vW7.xY0~zA2345", false},
+		{"illegal_percent", "aB3%dE6~gH9-jK2_mN5.pQ8~rS1-tU4_vW7.xY0~zA2345", false},
+		{"illegal_space", "aB3 dE6~gH9-jK2_mN5.pQ8~rS1-tU4_vW7.xY0~zA2345", false},
+	}
+	for _, tc := range cases {
+		if got := isPKCEVerifier(tc.v); got != tc.want {
+			t.Errorf("%s: isPKCEVerifier(%q) = %v, want %v", tc.name, tc.v, got, tc.want)
+		}
+	}
+
+	// Length boundary checks at the token endpoint: 42 and 129 must be rejected.
+	s := newOAuthTestServer(t)
+	redirectURI := "https://client.example/cb"
+	clientID := registerClient(t, s, "pkce-bounds", redirectURI)
+	_, challenge := pkcePair()
+	loc, status := authorizeFlow(t, s, clientID, redirectURI, challenge, "", "")
+	if status != http.StatusFound {
+		t.Fatalf("authorize status=%d", status)
+	}
+	u, _ := url.Parse(loc)
+	code := u.Query().Get("code")
+
+	for _, bad := range []string{strings.Repeat("a", 42), strings.Repeat("a", 129), "bad!" + strings.Repeat("a", 40)} {
+		rec := tokenRequest(t, s, url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"redirect_uri":  {redirectURI},
+			"client_id":     {clientID},
+			"code_verifier": {bad},
+		})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_grant") {
+			t.Fatalf("bad verifier len=%d should fail with 400 invalid_grant, got %d %s", len(bad), rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestOAuthRevokedCodesEvictsOldestFirstAndExpiresAfterRefreshTTL(t *testing.T) {
+	s := newOAuthTestServer(t)
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	now := time.Now().Unix()
+	// Expired entry older than 30d refresh TTL must be dropped.
+	st.revokedCodes["ancient"] = now - int64(oauthRefreshTTL.Seconds()) - 10
+	// Fill beyond oauthMaxRevokedCodes with monotonic timestamps; newest must survive.
+	for i := 0; i < oauthMaxRevokedCodes+5; i++ {
+		st.revokedCodes[fmt.Sprintf("code-%05d", i)] = now - int64(oauthMaxRevokedCodes+10-i)
+	}
+	st.pruneLocked()
+	_, ancientKept := st.revokedCodes["ancient"]
+	_, oldestKept := st.revokedCodes["code-00000"]
+	_, newestKept := st.revokedCodes[fmt.Sprintf("code-%05d", oauthMaxRevokedCodes+4)]
+	total := len(st.revokedCodes)
+	st.mu.Unlock()
+
+	if ancientKept {
+		t.Fatal("revoked code older than refresh TTL should be pruned")
+	}
+	if oldestKept {
+		t.Fatal("oldest revoked code should have been evicted first")
+	}
+	if !newestKept {
+		t.Fatal("newest revoked code must survive FIFO eviction")
+	}
+	if total != oauthMaxRevokedCodes {
+		t.Fatalf("expected %d revoked codes after prune, got %d", oauthMaxRevokedCodes, total)
+	}
+}

@@ -1511,8 +1511,34 @@ try {
 refresh();
 loadMagpieModels(false);
 loadOAuth();
-setInterval(refresh, 5000);
-setInterval(loadOAuthPairing, 5000);
+var _refreshInFlight = false;
+var _pairingInFlight = false;
+function pollRefresh() {
+  if (document.hidden || _refreshInFlight) return;
+  _refreshInFlight = true;
+  fetch('/ui/api/state')
+    .then(function (r) { return r.json(); })
+    .then(render)
+    .catch(function () {})
+    .finally(function () { _refreshInFlight = false; });
+}
+function pollOAuthPairing() {
+  if (document.hidden || _pairingInFlight) return;
+  _pairingInFlight = true;
+  fetch('/ui/api/oauth/pairing')
+    .then(function (r) { return r.json(); })
+    .then(renderOAuthPairing)
+    .catch(function () {})
+    .finally(function () { _pairingInFlight = false; });
+}
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden) {
+    pollRefresh();
+    pollOAuthPairing();
+  }
+});
+setInterval(pollRefresh, 5000);
+setInterval(pollOAuthPairing, 5000);
 </script>
 </body>
 </html>`

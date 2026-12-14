@@ -134,15 +134,18 @@ type tunnelManager struct {
 	// and the tray asks again on every menu action, so without a cache the
 	// machine runs `tailscale funnel status` several times a minute — each one
 	// a process spawn, and before hiddenCmd each one a flashing console window.
-	mu       sync.Mutex
-	cached   *tunnelStatus
-	cachedAt time.Time
+	mu        sync.Mutex
+	opMu      sync.Mutex // serializes Enable / Disable
+	cached    *tunnelStatus
+	cachedAt  time.Time
+	cachedErr bool
 }
 
-// tunnelStatusTTL is how long a status answer is reused. Enabling or disabling
-// invalidates it immediately, so the only staleness is a change made by hand
-// outside this server (a tailscale CLI call in a terminal).
+// tunnelStatusTTL is how long a successful status answer is reused.
 const tunnelStatusTTL = 15 * time.Second
+
+// tunnelErrorTTL is a shorter backoff when a status probe fails or times out.
+const tunnelErrorTTL = 3 * time.Second
 
 // tunnelStatusTimeout bounds the status probe. It is a local CLI call that
 // normally answers in well under a second; a wedged tailscaled must not turn
@@ -159,7 +162,11 @@ func (m *tunnelManager) Status() tunnelStatus {
 	// spawning a process of their own.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cached != nil && time.Since(m.cachedAt) < tunnelStatusTTL {
+	ttl := tunnelStatusTTL
+	if m.cachedErr {
+		ttl = tunnelErrorTTL
+	}
+	if m.cached != nil && time.Since(m.cachedAt) < ttl {
 		return *m.cached
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), tunnelStatusTimeout)
@@ -168,18 +175,25 @@ func (m *tunnelManager) Status() tunnelStatus {
 	if err != nil {
 		st.Detail = strings.TrimSpace(st.Detail + " " + err.Error())
 	}
+	if len(st.Detail) > 4096 {
+		st.Detail = st.Detail[:4096] + "..."
+	}
 	m.cached = &st
 	m.cachedAt = time.Now()
+	m.cachedErr = err != nil
 	return st
 }
 
 func (m *tunnelManager) invalidateStatus() {
 	m.mu.Lock()
 	m.cached = nil
+	m.cachedErr = false
 	m.mu.Unlock()
 }
 
 func (m *tunnelManager) Enable() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	m.invalidateStatus()
@@ -189,6 +203,8 @@ func (m *tunnelManager) Enable() error {
 }
 
 func (m *tunnelManager) Disable() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	m.invalidateStatus()

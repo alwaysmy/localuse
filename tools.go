@@ -542,6 +542,9 @@ func handleRead(ctx context.Context, s *server, args json.RawMessage) (toolOutpu
 	if a.MaxBytes <= 0 {
 		a.MaxBytes = 98304
 	}
+	if a.MaxBytes > 2<<20 {
+		a.MaxBytes = 2 << 20
+	}
 	base, baseErr := s.baseRoot(a.Workspace)
 	if baseErr != nil {
 		return toolOutput{}, baseErr
@@ -768,6 +771,9 @@ func handleSearchCode(ctx context.Context, s *server, args json.RawMessage) (too
 	protected := protectedPaths(s)
 	roots := s.currentRoots()
 	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if walkErr != nil {
 			return nil
 		}

@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -83,6 +84,8 @@ func (o *comObject) release() {
 	_, _, _ = syscall.SyscallN(o.vtblAt(2), uintptr(unsafe.Pointer(o)))
 }
 
+var pickerActive atomic.Bool
+
 // pickFolderDialog opens the modern native Windows Explorer folder picker
 // (IFileOpenDialog with FOS_PICKFOLDERS, supporting direct path input in the
 // address bar and crisp high-DPI rendering) and returns the selected directory
@@ -90,6 +93,9 @@ func (o *comObject) release() {
 func pickFolderDialog(ctx context.Context, initialDir string) (string, error) {
 	if ctx.Err() != nil {
 		return "", ctx.Err()
+	}
+	if !pickerActive.CompareAndSwap(false, true) {
+		return "", fmt.Errorf("folder picker is already open")
 	}
 	enablePerMonitorDPI()
 
@@ -100,6 +106,9 @@ func pickFolderDialog(ctx context.Context, initialDir string) (string, error) {
 	ch := make(chan pickResult, 1)
 
 	go func() {
+		// Release the single-flight guard only when the modal dialog actually
+		// closes, even if the HTTP request context was cancelled earlier.
+		defer pickerActive.Store(false)
 		// COM apartment-threaded UI requires a locked OS thread.
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()

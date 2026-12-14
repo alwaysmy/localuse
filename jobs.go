@@ -242,17 +242,20 @@ func (m *jobManager) startCmd(caller context.Context, s *server, workspace, path
 	}
 
 	m.mu.Lock()
-	m.evictLocked(time.Now())
+	evicted := m.evictLocked(time.Now())
 	if m.runningN >= m.maxJobs {
 		m.mu.Unlock()
+		removeEvictedFiles(evicted)
 		return nil, errf("jobs_busy", "running-job capacity reached (%d); wait for a job to finish", m.maxJobs)
 	}
 	if len(m.finished)+m.runningN >= m.maxRecords {
 		m.mu.Unlock()
+		removeEvictedFiles(evicted)
 		return nil, errf("jobs_retention_full", "retained output capacity reached; retry after the minimum retention window")
 	}
 	m.runningN++
 	m.mu.Unlock()
+	removeEvictedFiles(evicted)
 
 	// The HTTP caller's context ends when a request or connection ends; this
 	// detached job is instead bounded by its own wall-clock lifetime.
@@ -426,8 +429,9 @@ func (m *jobManager) startCmd(caller context.Context, s *server, workspace, path
 		m.runningN--
 		m.finished = append(m.finished, finishedJob{id: id, endedAt: time.Now()})
 		close(j.done)
-		m.evictLocked(time.Now())
+		evicted := m.evictLocked(time.Now())
 		m.mu.Unlock()
+		removeEvictedFiles(evicted)
 		cancel()
 	}()
 	return j, nil
@@ -477,8 +481,9 @@ func (s *server) acquireOwnedJob(ctx context.Context, id string) (*job, func(), 
 			if m.readers[id] == 0 {
 				delete(m.readers, id)
 			}
-			m.evictLocked(time.Now())
+			evicted := m.evictLocked(time.Now())
 			m.mu.Unlock()
+			removeEvictedFiles(evicted)
 		}, nil
 	}
 	m.mu.Unlock()
@@ -495,11 +500,13 @@ func (s *server) acquireOwnedJob(ctx context.Context, id string) (*job, func(), 
 
 // Reclaim completed work oldest-first only above the soft count and after
 // the minimum download window. A busy reader wins over eviction.
-func (m *jobManager) evictLocked(now time.Time) {
+// Returns output file paths to delete after releasing m.mu.
+func (m *jobManager) evictLocked(now time.Time) []string {
 	excess := len(m.finished) - m.maxRetain
 	if excess <= 0 {
-		return
+		return nil
 	}
+	var toRemove []string
 	kept := m.finished[:0]
 	for _, done := range m.finished {
 		if excess == 0 || now.Sub(done.endedAt) < m.minRetention || m.readers[done.id] > 0 {
@@ -509,9 +516,7 @@ func (m *jobManager) evictLocked(now time.Time) {
 		if j := m.jobs[done.id]; j != nil {
 			for _, path := range []string{j.OutPath, j.ErrPath} {
 				if path != "" {
-					if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-						log.Printf("cannot remove expired output for %s: %v", done.id, err)
-					}
+					toRemove = append(toRemove, path)
 				}
 			}
 			delete(m.jobs, done.id)
@@ -525,6 +530,15 @@ func (m *jobManager) evictLocked(now time.Time) {
 		excess--
 	}
 	m.finished = kept
+	return toRemove
+}
+
+func removeEvictedFiles(paths []string) {
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Printf("cannot remove expired job output %s: %v", path, err)
+		}
+	}
 }
 
 func (j *job) snapshot() map[string]any {
