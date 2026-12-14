@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -86,37 +87,90 @@ func (s *server) checkDeleteAllowed(command, cwd string) *toolError {
 			}
 			abs = filepath.Clean(abs)
 
-			if isProtected(abs, protected) || hasProtectedSegment(abs) {
-				return errf("delete_protected",
-					"refusing to delete %q: it is a control file or .git directory", raw)
-			}
-			for _, root := range s.currentRoots() {
-				if filepath.Clean(abs) == filepath.Clean(root) {
-					return errf("delete_root",
-						"refusing to delete the workspace root itself (%q)", root)
-				}
-			}
-
-			if filepath.Dir(abs) == abs {
-				return errf("delete_root",
-					"refusing to delete filesystem/drive root %q", abs)
-			}
-
-			inside := false
-			for _, root := range s.currentRoots() {
-				if hasPathPrefix(abs, root) {
-					inside = true
-					break
-				}
-			}
-			if !inside {
+			candidates := []string{abs}
+			if real, err := resolveDeleteTarget(abs); err != nil {
 				return errf("delete_outside_root",
-					"refusing to delete %q: it resolves outside the workspace %v; move the target inside the workspace, or ask the user to run this manually",
-					raw, s.currentRoots())
+					"refusing to delete %q: cannot resolve symlink/junction target (%v)", raw, err)
+			} else if real != "" && !strings.EqualFold(real, abs) {
+				candidates = append(candidates, real)
+			}
+
+			for _, target := range candidates {
+				if isProtected(target, protected) || hasProtectedSegment(target) {
+					return errf("delete_protected",
+						"refusing to delete %q: it is a control file or .git directory", raw)
+				}
+				for _, root := range s.currentRoots() {
+					if filepath.Clean(target) == filepath.Clean(root) {
+						return errf("delete_root",
+							"refusing to delete the workspace root itself (%q)", root)
+					}
+				}
+
+				if filepath.Dir(target) == target {
+					return errf("delete_root",
+						"refusing to delete filesystem/drive root %q", target)
+				}
+
+				inside := false
+				for _, root := range s.currentRoots() {
+					if hasPathPrefix(target, root) {
+						inside = true
+						break
+					}
+				}
+				if !inside {
+					return errf("delete_outside_root",
+						"refusing to delete %q: it resolves outside the workspace %v; move the target inside the workspace, or ask the user to run this manually",
+						raw, s.currentRoots())
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// resolveDeleteTarget resolves the deepest existing ancestor of abs via
+// filepath.EvalSymlinks so symlinks and Windows junctions inside a workspace
+// cannot redirect a delete outside the workspace or into a protected path.
+func resolveDeleteTarget(abs string) (string, error) {
+	probe := abs
+	var suffix []string
+	var lstatInfo os.FileInfo
+	for {
+		info, err := os.Lstat(probe)
+		if err == nil {
+			lstatInfo = info
+			break
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return abs, nil
+		}
+		suffix = append([]string{filepath.Base(probe)}, suffix...)
+		probe = parent
+	}
+	real, err := filepath.EvalSymlinks(probe)
+	if err != nil {
+		// Deleting a dangling symlink itself inside the workspace is safe as
+		// long as its parent directory resolves inside the workspace; traversing
+		// through a dangling/broken link (len(suffix) > 0) is still refused.
+		if len(suffix) == 0 && lstatInfo != nil && lstatInfo.Mode()&os.ModeSymlink != 0 {
+			parentReal, perr := filepath.EvalSymlinks(filepath.Dir(probe))
+			if perr != nil {
+				return "", perr
+			}
+			return filepath.Clean(filepath.Join(parentReal, filepath.Base(probe))), nil
+		}
+		return "", err
+	}
+	for _, part := range suffix {
+		real = filepath.Join(real, part)
+	}
+	return filepath.Clean(real), nil
 }
 
 // splitCommandStatements splits a command string on unquoted statement

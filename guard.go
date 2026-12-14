@@ -93,8 +93,7 @@ func checkContextualGit(command string) *toolError {
 	hasGit := false
 	for i, tok := range orig {
 		lower[i] = strings.ToLower(tok)
-		base := strings.TrimSuffix(lower[i], ".exe")
-		if base == "git" {
+		if isGitExecutableToken(lower[i]) {
 			hasGit = true
 		}
 	}
@@ -108,7 +107,7 @@ func checkContextualGit(command string) *toolError {
 	// restore` from being mistaken for `git restore`.
 	subIndex := func(name string) (int, bool) {
 		for i, tok := range lower {
-			if strings.TrimSuffix(tok, ".exe") != "git" {
+			if !isGitExecutableToken(tok) {
 				continue
 			}
 			j := i + 1
@@ -182,6 +181,19 @@ func checkContextualGit(command string) *toolError {
 		}
 	}
 	return nil
+}
+
+// isGitExecutableToken reports whether a lowercased shell token names the git
+// executable, including full paths and Windows shims (.exe, .cmd, .bat).
+func isGitExecutableToken(tok string) bool {
+	tok = strings.Trim(tok, `"'`)
+	if idx := strings.LastIndexAny(tok, `/\`); idx >= 0 {
+		tok = tok[idx+1:]
+	}
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		tok = strings.TrimSuffix(tok, ext)
+	}
+	return tok == "git"
 }
 
 // hasToken reports whether an exact token is present.

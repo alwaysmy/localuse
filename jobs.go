@@ -128,12 +128,14 @@ type job struct {
 	pid int
 	// jobObj is read by the cancel path and by the watcher goroutine, so it is
 	// only touched while holding mu.
-	jobObj    uintptr
-	mu        sync.Mutex
-	stdin     io.WriteCloser
-	cancel    context.CancelFunc
-	done      chan struct{}
-	closeOnce sync.Once
+	jobObj      uintptr
+	mu          sync.Mutex
+	stdinMu     sync.Mutex
+	stdin       io.WriteCloser
+	stdinClosed bool
+	cancel      context.CancelFunc
+	done        chan struct{}
+	closeOnce   sync.Once
 
 	cancelRequested bool
 	finalStdout     int64
@@ -335,9 +337,13 @@ func (m *jobManager) startCmd(caller context.Context, s *server, workspace, path
 	started = true
 	j.pid = cmd.Process.Pid
 	if jobObj, jobErr := newJobObject(); jobErr == nil && jobObj != 0 {
-		// Store before publishing the job. Only the waiter closes the handle.
-		_ = assignToJob(jobObj, j.pid)
-		j.jobObj = jobObj
+		if assignErr := assignToJob(jobObj, j.pid); assignErr != nil {
+			log.Printf("job %s: assignToJob(pid=%d) failed: %v; falling back to killProcessTree", id, j.pid, assignErr)
+			closeRawJobObject(jobObj)
+		} else {
+			// Store before publishing the job. Only the waiter closes the handle.
+			j.jobObj = jobObj
+		}
 	}
 
 	observeJob(caller, j)
@@ -375,7 +381,10 @@ func (m *jobManager) startCmd(caller context.Context, s *server, workspace, path
 		errInfo, errErr := errFile.Stat()
 		outClose, errClose := outFile.Close(), errFile.Close()
 		if stdinPipe != nil {
+			j.stdinMu.Lock()
+			j.stdinClosed = true
 			_ = stdinPipe.Close()
+			j.stdinMu.Unlock()
 		}
 
 		j.mu.Lock()
@@ -828,16 +837,20 @@ func handleJobSendInput(ctx context.Context, s *server, args json.RawMessage) (t
 		text += "\n"
 	}
 	j.mu.Lock()
-	stdin := j.stdin
 	status := j.Status
 	j.mu.Unlock()
 	if status != "running" {
 		return toolOutput{}, errf("job_finished", "job %s already finished (%s)", j.ID, status)
 	}
-	if stdin == nil {
+	j.stdinMu.Lock()
+	defer j.stdinMu.Unlock()
+	if j.stdin == nil {
 		return toolOutput{}, errf("no_stdin", "job %s has no stdin pipe", j.ID)
 	}
-	if _, err := io.WriteString(stdin, text); err != nil {
+	if j.stdinClosed {
+		return toolOutput{}, errf("job_finished", "job %s stdin already closed", j.ID)
+	}
+	if _, err := io.WriteString(j.stdin, text); err != nil {
 		return toolOutput{}, errf("stdin_write_failed", "%v", err)
 	}
 	return toolOutput{Text: fmt.Sprintf("sent %d bytes to %s", len(text), j.ID)}, nil

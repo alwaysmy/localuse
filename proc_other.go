@@ -19,4 +19,6 @@ func killProcessTree(j *job) {
 	_ = syscall.Kill(-j.pid, syscall.SIGKILL)
 }
 
+func closeRawJobObject(uintptr) {}
+
 func closeJobObject(j *job) {}

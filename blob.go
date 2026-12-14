@@ -175,12 +175,7 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	entry, ok := blobEntry{}, false
-	if r.Method == http.MethodHead {
-		entry, ok = s.blobs.peek(token)
-	} else {
-		entry, ok = s.blobs.take(token)
-	}
+	entry, ok := s.blobs.peek(token)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -195,6 +190,12 @@ func (s *server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if r.Method != http.MethodHead {
+		if _, ok := s.blobs.take(token); !ok {
+			http.NotFound(w, r)
+			return
+		}
 	}
 
 	start := time.Now()

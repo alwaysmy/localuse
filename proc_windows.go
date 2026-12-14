@@ -75,12 +75,19 @@ func killProcessTree(j *job) {
 	_ = hiddenCmd(nil, "taskkill", "/T", "/F", "/PID", strconv.Itoa(j.pid)).Run()
 }
 
+func closeRawJobObject(h uintptr) {
+	if h != 0 {
+		_ = windows.CloseHandle(windows.Handle(h))
+	}
+}
+
 func closeJobObject(j *job) {
 	j.mu.Lock()
 	handle := j.jobObj
 	j.jobObj = 0
 	j.mu.Unlock()
 	if handle == 0 {
+		killProcessTree(j)
 		return
 	}
 	j.closeOnce.Do(func() {
