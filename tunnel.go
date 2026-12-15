@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +36,8 @@ type tunnelStatus struct {
 // ---- Tailscale Funnel ----
 
 type tailscaleFunnel struct {
-	port int
+	port  int
+	runFn runFn
 }
 
 func (t *tailscaleFunnel) Name() string { return "tailscale-funnel" }
@@ -55,7 +59,14 @@ func (t *tailscaleFunnel) binPath() (string, error) {
 	return "", fmt.Errorf("tailscale CLI not found")
 }
 
+// runFn executes the tailscale CLI. Tests replace it to exercise Status()
+// without a tailnet; production always uses the binary from binPath.
+type runFn func(ctx context.Context, args ...string) (string, error)
+
 func (t *tailscaleFunnel) run(ctx context.Context, args ...string) (string, error) {
+	if t.runFn != nil {
+		return t.runFn(ctx, args...)
+	}
 	bin, err := t.binPath()
 	if err != nil {
 		return "", err
@@ -71,26 +82,130 @@ func (t *tailscaleFunnel) run(ctx context.Context, args ...string) (string, erro
 }
 
 func (t *tailscaleFunnel) Status(ctx context.Context) (tunnelStatus, error) {
-	out, err := t.run(ctx, "funnel", "status")
-	if err != nil && out == "" {
-		return tunnelStatus{Provider: t.Name()}, err
+	// Prefer the JSON form: it names the funnel decision per host:port
+	// (AllowFunnel) and the proxied port of every handler, so neither the
+	// wording of the text annotations nor map iteration order can change the
+	// answer. The text form is the fallback for older CLIs that reject --json.
+	out, err := t.run(ctx, "funnel", "status", "--json")
+	if err == nil {
+		if st, ok := parseFunnelStatusJSON(t.Name(), t.port, out); ok {
+			return st, nil
+		}
 	}
-	return parseFunnelStatus(t.Name(), out), nil
+	text, terr := t.run(ctx, "funnel", "status")
+	if terr != nil && text == "" {
+		if err != nil {
+			return tunnelStatus{Provider: t.Name()}, err
+		}
+		return tunnelStatus{Provider: t.Name()}, terr
+	}
+	return parseFunnelStatus(t.Name(), text), nil
 }
 
-// parseFunnelStatus interprets `tailscale funnel status` output.
+// funnelStatusJSON is the subset of `tailscale funnel status --json` we read.
+// The CLI marshals ipn.ServeConfig, where AllowFunnel is a per host:port flag
+// and Web maps host:port onto handlers.
+type funnelStatusJSON struct {
+	Web         map[string]funnelWebEntry `json:"Web"`
+	AllowFunnel map[string]bool           `json:"AllowFunnel"`
+}
+
+type funnelWebEntry struct {
+	Handlers map[string]funnelHandler `json:"Handlers"`
+}
+
+type funnelHandler struct {
+	Proxy string `json:"Proxy"`
+}
+
+// parseFunnelStatusJSON picks the funnel entry that fronts this server's port.
+// It reports ok=false when the payload is not a serve config we can interpret,
+// so the caller can fall back to the text output.
+func parseFunnelStatusJSON(provider string, port int, out string) (tunnelStatus, bool) {
+	st := tunnelStatus{Provider: provider, Detail: out}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" || trimmed == "null" {
+		// No serve config at all: the CLI prints null on a bare machine.
+		return st, true
+	}
+	var cfg funnelStatusJSON
+	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+		return st, false
+	}
+	if len(cfg.Web) == 0 && len(cfg.AllowFunnel) == 0 {
+		return st, true
+	}
+	// Only entries whose AllowFunnel flag is true are reachable from the
+	// internet; a plain `tailscale serve` entry leaves it false or absent.
+	best := ""
+	bestProxies := false
+	for hostPort, allowed := range cfg.AllowFunnel {
+		if !allowed {
+			continue
+		}
+		web := cfg.Web[hostPort]
+		proxiesThis := handlerProxiesPort(web, port)
+		switch {
+		case best == "":
+			best, bestProxies = hostPort, proxiesThis
+		case proxiesThis && !bestProxies:
+			// Prefer the entry that actually fronts this server.
+			best, bestProxies = hostPort, true
+		}
+	}
+	if best == "" {
+		return st, true
+	}
+	st.Enabled = true
+	st.PublicURL = "https://" + hostOnly(best)
+	return st, true
+}
+
+// handlerProxiesPort reports whether any handler forwards to this port on the
+// loopback interface. Handler proxies are full URLs ("http://127.0.0.1:8787"),
+// not bare host:port pairs.
+func handlerProxiesPort(web funnelWebEntry, port int) bool {
+	for _, h := range web.Handlers {
+		if h.Proxy == "" {
+			continue
+		}
+		u, err := url.Parse(h.Proxy)
+		if err != nil {
+			continue
+		}
+		host, p, err := net.SplitHostPort(u.Host)
+		if err != nil || p != strconv.Itoa(port) {
+			continue
+		}
+		switch host {
+		case "127.0.0.1", "localhost", "::1", "[::1]":
+			return true
+		}
+	}
+	return false
+}
+
+// hostOnly drops the port from a "host:port" key, leaving 443 implicit.
+func hostOnly(hostPort string) string {
+	if host, p, err := net.SplitHostPort(hostPort); err == nil && p == "443" {
+		return host
+	}
+	return hostPort
+}
+
+// parseFunnelStatus interprets the text form of `tailscale funnel status`.
 //
-// Two independent serve configs can coexist: a `tailscale serve` entry is
-// annotated "(tailnet only)" while a Funnel entry is annotated "(Funnel on)".
-// The old rule — any non-empty output that is not "No serve config" means
-// published — made a machine that only ran `tailscale serve` report
-// Enabled=true with an empty PublicURL, so the console lit its "Funnel: on"
-// switch while the MCP entry below still said "未启用".
+// This is the fallback for CLIs without --json. Each serve entry is annotated:
+// "(tailnet only)" for a config reachable only inside the tailnet, "(Funnel
+// on)" once it is published. The original rule — any non-empty output that is
+// not "No serve config" means published — made a machine that only ran
+// `tailscale serve` report Enabled=true with an empty PublicURL, so the console
+// lit its "Funnel: on" switch while the MCP entry below still said "未启用".
 //
-// A public entry must therefore be an https:// line that is not marked
-// tailnet-only. Requiring the "(Funnel on)" text instead would break on
-// tailscale versions that word the annotation differently, and the negative
-// check still rejects plain `serve` output.
+// A public entry is therefore an https:// line that is not marked tailnet-only.
+// The negative test keeps working if the annotation is reworded, and it still
+// rejects a plain `serve` config on 443. Prefer parseFunnelStatusJSON when the
+// CLI supports it: this form cannot tell which port a host fronts.
 func parseFunnelStatus(provider, out string) tunnelStatus {
 	st := tunnelStatus{Provider: provider, Detail: out}
 	if strings.Contains(out, "No serve config") {

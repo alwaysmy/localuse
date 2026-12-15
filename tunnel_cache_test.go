@@ -100,6 +100,22 @@ func TestFunnelStatusParsing(t *testing.T) {
 			publicURL: host,
 		},
 		{
+			// The text fallback accepts any https line that is not marked
+			// tailnet-only, so a reworded or extended annotation still counts.
+			// This pins the negative-match design against a future "just look
+			// for (Funnel on)" simplification.
+			name:      "unknown annotation is still public",
+			out:       host + " (public)",
+			enabled:   true,
+			publicURL: host,
+		},
+		{
+			name:      "extended funnel annotation",
+			out:       host + " (Funnel on, TLS terminated)",
+			enabled:   true,
+			publicURL: host,
+		},
+		{
 			// The comment header "# - https://..." must not be mistaken for the host.
 			name: "comment header alone",
 			out:  "# Funnel on:\n#     - " + host + "\n",
@@ -129,33 +145,156 @@ func TestFunnelStatusParsing(t *testing.T) {
 	}
 }
 
-// erroringFunnelProvider returns output together with an error, the shape
-// `tailscale funnel status` takes when tailscaled is unreachable but still
-// prints something to stderr.
-type erroringFunnelProvider struct{ calls int32 }
-
-func (p *erroringFunnelProvider) Name() string { return "fake-error" }
-func (p *erroringFunnelProvider) Status(ctx context.Context) (tunnelStatus, error) {
-	atomic.AddInt32(&p.calls, 1)
-	return parseFunnelStatus(p.Name(), "backend unavailable"), errors.New("tailscale not running")
+// fakeFunnelCLI drives the real tailscaleFunnel.Status through an injected
+// runner, so the CLI-call contract is exercised rather than a stand-in.
+type fakeFunnelCLI struct {
+	jsonOut, jsonErr string
+	textOut, textErr string
+	calls            int32
 }
-func (p *erroringFunnelProvider) Enable(ctx context.Context, port int) error { return nil }
-func (p *erroringFunnelProvider) Disable(ctx context.Context) error          { return nil }
 
-// Status() reports an error only when the probe produced no output at all.
-// The manager keys its shorter retry backoff off that distinction, so a probe
-// that printed something must not look like a hard failure.
-func TestTunnelStatusIgnoresErrorWithOutput(t *testing.T) {
-	p := &erroringFunnelProvider{}
-	m := newTunnelManager(p, 8787)
-	if st := m.Status(); st.Enabled {
-		t.Fatalf("unparseable output must not report published: %+v", st)
+func (f *fakeFunnelCLI) run(ctx context.Context, args ...string) (string, error) {
+	atomic.AddInt32(&f.calls, 1)
+	if len(args) > 0 && args[len(args)-1] == "--json" {
+		return f.jsonOut, errFrom(f.jsonErr)
 	}
-	// Repeated polls must reuse the cache rather than re-spawning the CLI.
-	for i := 0; i < 5; i++ {
-		m.Status()
+	return f.textOut, errFrom(f.textErr)
+}
+
+func errFrom(msg string) error {
+	if msg == "" {
+		return nil
 	}
-	if got := atomic.LoadInt32(&p.calls); got != 1 {
-		t.Fatalf("expected 1 provider call, got %d", got)
+	return errors.New(msg)
+}
+
+// Status() reports an error only when neither probe produced any output. The
+// manager keys its shorter retry backoff on that distinction, so a probe that
+// printed something must not look like a hard failure.
+func TestFunnelStatusErrorOnlyWithoutOutput(t *testing.T) {
+	t.Run("no output at all is an error", func(t *testing.T) {
+		f := &fakeFunnelCLI{jsonErr: "boom", textErr: "boom"}
+		st, err := (&tailscaleFunnel{port: 8787, runFn: f.run}).Status(context.Background())
+		if err == nil {
+			t.Fatalf("expected an error when both probes are empty: %+v", st)
+		}
+	})
+
+	t.Run("output with an error is not an error", func(t *testing.T) {
+		f := &fakeFunnelCLI{jsonErr: "boom", textOut: "backend unavailable", textErr: "boom"}
+		st, err := (&tailscaleFunnel{port: 8787, runFn: f.run}).Status(context.Background())
+		if err != nil {
+			t.Fatalf("output on stderr must not surface as an error: %v", err)
+		}
+		if st.Enabled {
+			t.Fatalf("unparseable output must not report published: %+v", st)
+		}
+	})
+
+	t.Run("json is preferred over text", func(t *testing.T) {
+		f := &fakeFunnelCLI{
+			jsonOut: `{"Web":{"h.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},` +
+				`"AllowFunnel":{"h.ts.net:443":true}}`,
+			// Deliberately contradictory text output: JSON must win.
+			textOut: "No serve config",
+		}
+		st, err := (&tailscaleFunnel{port: 8787, runFn: f.run}).Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Enabled || st.PublicURL != "https://h.ts.net" {
+			t.Fatalf("json status not used: %+v", st)
+		}
+	})
+
+	t.Run("unparseable json falls back to text", func(t *testing.T) {
+		f := &fakeFunnelCLI{
+			jsonOut: "flag provided but not defined: --json",
+			jsonErr: "exit status 1",
+			textOut: "https://h.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:8787",
+		}
+		st, err := (&tailscaleFunnel{port: 8787, runFn: f.run}).Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Enabled || st.PublicURL != "https://h.ts.net" {
+			t.Fatalf("text fallback not used: %+v", st)
+		}
+	})
+}
+
+func TestFunnelStatusJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		port      int
+		out       string
+		ok        bool
+		enabled   bool
+		publicURL string
+	}{
+		{
+			name: "bare machine prints null",
+			out:  "null",
+			ok:   true,
+		},
+		{
+			name: "empty object",
+			out:  "{}",
+			ok:   true,
+		},
+		{
+			name: "serve only leaves AllowFunnel false",
+			port: 8787,
+			out: `{"Web":{"h:8080":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3080"}}}},` +
+				`"AllowFunnel":{"h:8080":false}}`,
+			ok: true,
+		},
+		{
+			name:      "funnel on 443 fronts this port",
+			port:      8787,
+			out:       `{"Web":{"h:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},` + `"AllowFunnel":{"h:443":true}}`,
+			ok:        true,
+			enabled:   true,
+			publicURL: "https://h",
+		},
+		{
+			// Two public entries: the one proxying this server must win, whatever
+			// order the map iterates in.
+			name: "prefers the entry proxying our port",
+			port: 8787,
+			out: `{"Web":{"h:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3080"}}},` +
+				`"h:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},` +
+				`"AllowFunnel":{"h:8443":true,"h:443":true}}`,
+			ok:        true,
+			enabled:   true,
+			publicURL: "https://h",
+		},
+		{
+			name:      "non-443 port keeps its port",
+			port:      8787,
+			out:       `{"Web":{"h:8443":{"Handlers":{"/":{"Proxy":"http://localhost:8787"}}}},` + `"AllowFunnel":{"h:8443":true}}`,
+			ok:        true,
+			enabled:   true,
+			publicURL: "https://h:8443",
+		},
+		{
+			name: "not a serve config",
+			out:  "flag provided but not defined: --json",
+			ok:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, ok := parseFunnelStatusJSON("fake", tc.port, tc.out)
+			if ok != tc.ok {
+				t.Fatalf("ok = %v, want %v", ok, tc.ok)
+			}
+			if st.Enabled != tc.enabled {
+				t.Fatalf("enabled = %v, want %v (%+v)", st.Enabled, tc.enabled, st)
+			}
+			if st.PublicURL != tc.publicURL {
+				t.Fatalf("public url = %q, want %q", st.PublicURL, tc.publicURL)
+			}
+		})
 	}
 }
