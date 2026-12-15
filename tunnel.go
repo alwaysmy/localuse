@@ -71,29 +71,41 @@ func (t *tailscaleFunnel) run(ctx context.Context, args ...string) (string, erro
 }
 
 func (t *tailscaleFunnel) Status(ctx context.Context) (tunnelStatus, error) {
-	st := tunnelStatus{Provider: t.Name()}
 	out, err := t.run(ctx, "funnel", "status")
 	if err != nil && out == "" {
-		return st, err
+		return tunnelStatus{Provider: t.Name()}, err
 	}
-	st.Detail = out
+	return parseFunnelStatus(t.Name(), out), nil
+}
+
+// parseFunnelStatus interprets `tailscale funnel status` output.
+//
+// Two independent serve configs can coexist: a `tailscale serve` entry is
+// annotated "(tailnet only)" while a Funnel entry is annotated "(Funnel on)".
+// The old rule — any non-empty output that is not "No serve config" means
+// published — made a machine that only ran `tailscale serve` report
+// Enabled=true with an empty PublicURL, so the console lit its "Funnel: on"
+// switch while the MCP entry below still said "未启用".
+//
+// A public entry must therefore be an https:// line that is not marked
+// tailnet-only. Requiring the "(Funnel on)" text instead would break on
+// tailscale versions that word the annotation differently, and the negative
+// check still rejects plain `serve` output.
+func parseFunnelStatus(provider, out string) tunnelStatus {
+	st := tunnelStatus{Provider: provider, Detail: out}
 	if strings.Contains(out, "No serve config") {
-		return st, nil
+		return st
 	}
-	st.Enabled = true
-	// First https:// line of the status block is the public host.
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "https://") {
-			st.PublicURL = strings.Fields(line)[0]
-			break
+		if !strings.HasPrefix(line, "https://") || strings.Contains(line, "(tailnet only)") {
+			continue
 		}
+		st.Enabled = true
+		st.PublicURL = strings.TrimSuffix(strings.Fields(line)[0], "/")
+		break
 	}
-	// The MCP URL needs the path key, which only the caller knows.
-	if st.PublicURL != "" {
-		st.PublicURL = strings.TrimSuffix(st.PublicURL, "/")
-	}
-	return st, nil
+	return st
 }
 
 func (t *tailscaleFunnel) Enable(ctx context.Context, port int) error {
