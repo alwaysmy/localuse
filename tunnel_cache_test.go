@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 )
@@ -53,50 +54,108 @@ func TestTunnelToggleInvalidatesCache(t *testing.T) {
 }
 
 func TestFunnelStatusParsing(t *testing.T) {
-	// `tailscale serve` only: tailnet-visible, never public.
-	serveOnly := "http://desktop-rnh7t8p:8080 (tailnet only)\n" +
-		"http://desktop-rnh7t8p.taile76c9c.ts.net:8080 (tailnet only)\n" +
-		"|-- / proxy http://127.0.0.1:3080"
-	if st := parseFunnelStatus("fake-funnel", serveOnly); st.Enabled {
-		t.Fatalf("tailnet-only serve must not report Funnel enabled: %+v", st)
+	const host = "https://desktop-rnh7t8p.taile76c9c.ts.net"
+	cases := []struct {
+		name      string
+		out       string
+		enabled   bool
+		publicURL string
+	}{
+		{
+			// `tailscale serve` only: tailnet-visible, never public.
+			name: "serve only on http",
+			out: "http://desktop-rnh7t8p:8080 (tailnet only)\n" +
+				"http://desktop-rnh7t8p.taile76c9c.ts.net:8080 (tailnet only)\n" +
+				"|-- / proxy http://127.0.0.1:3080",
+		},
+		{
+			// tailscale serve on 443: an https:// line that is still tailnet-only.
+			name: "serve only on https",
+			out:  host + " (tailnet only)\n|-- / proxy http://127.0.0.1:8787",
+		},
+		{
+			name: "funnel published next to a tailnet-only entry",
+			out: "# Funnel on:\n#     - " + host + "\n\n" +
+				host + " (Funnel on)\n" +
+				"|-- / proxy http://127.0.0.1:8787\n\n" +
+				"http://desktop-rnh7t8p:8080 (tailnet only)",
+			enabled:   true,
+			publicURL: host,
+		},
+		{
+			// The parser must skip a tailnet-only https line and keep looking
+			// rather than stopping at the first https:// match.
+			name: "tailnet-only https line before the funnel entry",
+			out: host + " (tailnet only)\n" +
+				"|-- / proxy http://127.0.0.1:3080\n\n" +
+				host + " (Funnel on)\n" +
+				"|-- / proxy http://127.0.0.1:8787",
+			enabled:   true,
+			publicURL: host,
+		},
+		{
+			name:      "trailing slash is trimmed",
+			out:       host + "/ (Funnel on)",
+			enabled:   true,
+			publicURL: host,
+		},
+		{
+			// The comment header "# - https://..." must not be mistaken for the host.
+			name: "comment header alone",
+			out:  "# Funnel on:\n#     - " + host + "\n",
+		},
+		{
+			name: "no serve config",
+			out:  "No serve config",
+		},
+		{
+			name: "empty output",
+			out:  "",
+		},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := parseFunnelStatus("fake-funnel", tc.out)
+			if st.Enabled != tc.enabled {
+				t.Fatalf("enabled = %v, want %v (status %+v)", st.Enabled, tc.enabled, st)
+			}
+			if st.PublicURL != tc.publicURL {
+				t.Fatalf("public url = %q, want %q", st.PublicURL, tc.publicURL)
+			}
+			if st.Provider != "fake-funnel" {
+				t.Fatalf("provider = %q", st.Provider)
+			}
+		})
+	}
+}
 
-	// Funnel published: the console must report both enabled and the URL.
-	funnel := "# Funnel on:\n#     - https://desktop-rnh7t8p.taile76c9c.ts.net\n\n" +
-		"https://desktop-rnh7t8p.taile76c9c.ts.net (Funnel on)\n" +
-		"|-- / proxy http://127.0.0.1:8787\n\n" +
-		"http://desktop-rnh7t8p:8080 (tailnet only)"
-	st := parseFunnelStatus("fake-funnel", funnel)
-	if !st.Enabled {
-		t.Fatalf("expected enabled: %+v", st)
-	}
-	if st.PublicURL != "https://desktop-rnh7t8p.taile76c9c.ts.net" {
-		t.Fatalf("bad public url: %q", st.PublicURL)
-	}
+// erroringFunnelProvider returns output together with an error, the shape
+// `tailscale funnel status` takes when tailscaled is unreachable but still
+// prints something to stderr.
+type erroringFunnelProvider struct{ calls int32 }
 
-	// The comment header "# - https://..." must not be mistaken for the host.
-	if st := parseFunnelStatus("fake-funnel", "# Funnel on:\n#     - https://example.ts.net\n"); st.Enabled {
-		t.Fatalf("comment header alone must not count as published: %+v", st)
-	}
+func (p *erroringFunnelProvider) Name() string { return "fake-error" }
+func (p *erroringFunnelProvider) Status(ctx context.Context) (tunnelStatus, error) {
+	atomic.AddInt32(&p.calls, 1)
+	return parseFunnelStatus(p.Name(), "backend unavailable"), errors.New("tailscale not running")
+}
+func (p *erroringFunnelProvider) Enable(ctx context.Context, port int) error { return nil }
+func (p *erroringFunnelProvider) Disable(ctx context.Context) error          { return nil }
 
-	// Nothing configured at all.
-	if st := parseFunnelStatus("fake-funnel", "No serve config"); st.Enabled {
-		t.Fatalf("no serve config must be disabled: %+v", st)
+// Status() reports an error only when the probe produced no output at all.
+// The manager keys its shorter retry backoff off that distinction, so a probe
+// that printed something must not look like a hard failure.
+func TestTunnelStatusIgnoresErrorWithOutput(t *testing.T) {
+	p := &erroringFunnelProvider{}
+	m := newTunnelManager(p, 8787)
+	if st := m.Status(); st.Enabled {
+		t.Fatalf("unparseable output must not report published: %+v", st)
 	}
-
-	// tailscale serve on 443: an https:// line that is still tailnet-only.
-	serveHTTPS := "https://desktop-rnh7t8p.taile76c9c.ts.net (tailnet only)\n" +
-		"|-- / proxy http://127.0.0.1:8787"
-	if st := parseFunnelStatus("fake-funnel", serveHTTPS); st.Enabled {
-		t.Fatalf("tailnet-only https serve must not report published: %+v", st)
+	// Repeated polls must reuse the cache rather than re-spawning the CLI.
+	for i := 0; i < 5; i++ {
+		m.Status()
 	}
-
-	// A Funnel entry next to a tailnet-only one must win, whatever the wording
-	// of the annotation, as long as it is https and not tailnet-only.
-	mixed := "https://desktop-rnh7t8p.taile76c9c.ts.net (Funnel on)\n" +
-		"|-- / proxy http://127.0.0.1:8787\n\n" +
-		"http://desktop-rnh7t8p:8080 (tailnet only)"
-	if st := parseFunnelStatus("fake-funnel", mixed); !st.Enabled || st.PublicURL != "https://desktop-rnh7t8p.taile76c9c.ts.net" {
-		t.Fatalf("funnel entry not picked up: %+v", st)
+	if got := atomic.LoadInt32(&p.calls); got != 1 {
+		t.Fatalf("expected 1 provider call, got %d", got)
 	}
 }
