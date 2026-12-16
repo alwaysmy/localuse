@@ -5,16 +5,16 @@ package main
 import "testing"
 
 func TestBuildAutostartCommand(t *testing.T) {
-	got := buildAutostartCommand(`D:\AI\localuse\localuse.exe`, "127.0.0.1:8787", []string{`D:\Work Designs\proj`, `D:\AI\localuse`}, true)
-	want := `"D:\AI\localuse\localuse.exe" --listen "127.0.0.1:8787" --root "D:\Work Designs\proj" --root "D:\AI\localuse" --tray`
+	got := buildAutostartCommand(`D:\AI\localuse\localuse.exe`, `D:\AI\localuse`, "127.0.0.1:8787", "tailscale", []string{`D:\Work Designs\proj`, `D:\AI\localuse`}, true)
+	want := `"D:\AI\localuse\localuse.exe" --workdir "D:\AI\localuse" --listen "127.0.0.1:8787" --root "D:\Work Designs\proj" --root "D:\AI\localuse" --tray`
 	if got != want {
 		t.Fatalf("got:\n  %s\nwant:\n  %s", got, want)
 	}
 
-	gotNoTray := buildAutostartCommand(`D:\AI\localuse\localuse.exe`, "127.0.0.1:8787", nil, false)
-	wantNoTray := `"D:\AI\localuse\localuse.exe" --listen "127.0.0.1:8787"`
-	if gotNoTray != wantNoTray {
-		t.Fatalf("got:\n  %s\nwant:\n  %s", gotNoTray, wantNoTray)
+	gotCustomTunnel := buildAutostartCommand(`D:\AI\localuse\localuse.exe`, `D:\AI\localuse`, "127.0.0.1:8787", "none", nil, false)
+	wantCustomTunnel := `"D:\AI\localuse\localuse.exe" --workdir "D:\AI\localuse" --listen "127.0.0.1:8787" --tunnel "none"`
+	if gotCustomTunnel != wantCustomTunnel {
+		t.Fatalf("got:\n  %s\nwant:\n  %s", gotCustomTunnel, wantCustomTunnel)
 	}
 }
 

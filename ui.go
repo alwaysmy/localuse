@@ -20,6 +20,7 @@ type localUI struct {
 	tunnels    *tunnelManager
 	version    string
 	listenAddr string
+	tunnelKind string
 	tray       bool
 }
 
@@ -476,7 +477,7 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Autostart != nil {
-		if err := setAutostartEnabled(*req.Autostart, u.listenAddr, u.server.currentRoots(), u.tray); err != nil {
+		if err := setAutostartEnabled(*req.Autostart, u.listenAddr, u.tunnelKind, u.server.currentRoots(), u.tray); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "state": u.state()})
 			return
 		}
@@ -520,7 +521,7 @@ func (u *localUI) handleAutostart(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
 			return
 		}
-		if err := setAutostartEnabled(req.Enabled, u.listenAddr, u.server.currentRoots(), u.tray); err != nil {
+		if err := setAutostartEnabled(req.Enabled, u.listenAddr, u.tunnelKind, u.server.currentRoots(), u.tray); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "supported": autostartSupported(), "error": err.Error(), "state": u.state()})
 			return
 		}

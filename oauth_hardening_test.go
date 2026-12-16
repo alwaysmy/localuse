@@ -599,3 +599,29 @@ func TestOAuthQueryClientSecretRejectedAndRevokeOracleHardened(t *testing.T) {
 		t.Fatalf("empty RemoteAddr expected 403 (fail-closed), got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestOAuthTokenRejectsQueryStringParams(t *testing.T) {
+	s := newOAuthTestServer(t)
+	cid, _, refresh, _, _ := fullOAuthFlow(t, s, "query-reject")
+
+	// Passing grant_type / refresh_token in URL query must be rejected.
+	q := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh},
+		"client_id":     {cid},
+	}.Encode()
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/token?"+q, nil, map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("query-only /oauth/token expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Passing grant_type in body but refresh_token in URL query must be rejected.
+	rec2 := oauthRequest(t, s, http.MethodPost, "/oauth/token?refresh_token="+url.QueryEscape(refresh),
+		[]byte(url.Values{"grant_type": {"refresh_token"}, "client_id": {cid}}.Encode()),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("query refresh_token expected 400, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+}

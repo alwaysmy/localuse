@@ -1429,13 +1429,13 @@ func (s *server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
 		return
 	}
-	switch r.Form.Get("grant_type") {
+	switch r.PostForm.Get("grant_type") {
 	case "authorization_code":
 		s.oauthTokenAuthCode(w, r)
 	case "refresh_token":
 		s.oauthTokenRefresh(w, r)
 	default:
-		s.oauthAudit("oauth_token", r.Form.Get("client_id"), r.Form.Get("grant_type"), "unsupported_grant_type", false)
+		s.oauthAudit("oauth_token", r.PostForm.Get("client_id"), r.PostForm.Get("grant_type"), "unsupported_grant_type", false)
 		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
 	}
 }
@@ -1452,11 +1452,11 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		writeOAuthClientAuthError(w, true, "malformed Basic authorization header")
 		return
 	}
-	code := r.Form.Get("code")
-	redirectURI := r.Form.Get("redirect_uri")
-	verifier := r.Form.Get("code_verifier")
+	code := r.PostForm.Get("code")
+	redirectURI := r.PostForm.Get("redirect_uri")
+	verifier := r.PostForm.Get("code_verifier")
 	clientID := auth.clientID
-	resource := r.Form.Get("resource")
+	resource := r.PostForm.Get("resource")
 	if code == "" || verifier == "" || redirectURI == "" || clientID == "" {
 		s.oauthAudit("oauth_token", clientID, "", "missing_parameters", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, client_id, redirect_uri and code_verifier are required")
@@ -1589,9 +1589,9 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthClientAuthError(w, true, "malformed Basic authorization header")
 		return
 	}
-	refresh := r.Form.Get("refresh_token")
+	refresh := r.PostForm.Get("refresh_token")
 	clientID := auth.clientID
-	resource := strings.TrimSuffix(r.Form.Get("resource"), "/")
+	resource := strings.TrimSuffix(r.PostForm.Get("resource"), "/")
 	if refresh == "" {
 		s.oauthAudit("oauth_token", clientID, "", "missing_refresh_token", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")

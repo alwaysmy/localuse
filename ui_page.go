@@ -516,7 +516,7 @@ const uiPageHTML = `<!doctype html>
                 <span class="switch-desc">关闭后 /mcp/&lt;key&gt; 直接返回 404，仅允许 OAuth 接入（/mcp、/.well-known/*、/oauth/*、/blob/* 不受影响）。</span>
               </span>
             </label>
-            <div class="muted" id="legacy-key-disabled-note" style="display:none;padding:8px 10px;border-radius:8px;background:var(--well);border:1px solid var(--line)">已关闭旧 URL 密钥接入，当前仅允许通过 OAuth 2.1（/mcp）接入。</div>
+            <div class="muted" id="legacy-key-disabled-note" style="display:none;padding:8px 10px;border-radius:8px;background:var(--well);border:1px solid var(--line)">已关闭所有 /mcp/&lt;token&gt; 路径鉴权（含旧 URL 密钥与命名客户端），当前仅允许通过 OAuth 2.1（/mcp）接入。</div>
             <div class="row" id="legacy-key-area" style="justify-content:space-between">
               <div>
                 <code id="key-masked">—</code>

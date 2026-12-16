@@ -50,10 +50,16 @@ func quoteWinArg(s string) string {
 	return b.String()
 }
 
-func buildAutostartCommand(exePath, listenAddr string, roots []string, tray bool) string {
+func buildAutostartCommand(exePath, workDir, listenAddr, tunnelKind string, roots []string, tray bool) string {
 	parts := []string{quoteWinArg(exePath)}
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		parts = append(parts, "--workdir", quoteWinArg(wd))
+	}
 	if strings.TrimSpace(listenAddr) != "" {
 		parts = append(parts, "--listen", quoteWinArg(strings.TrimSpace(listenAddr)))
+	}
+	if tk := strings.TrimSpace(tunnelKind); tk != "" && !strings.EqualFold(tk, "tailscale") {
+		parts = append(parts, "--tunnel", quoteWinArg(tk))
 	}
 	for _, r := range roots {
 		if trimmed := strings.TrimSpace(r); trimmed != "" {
@@ -85,7 +91,7 @@ func getAutostartEnabled() (bool, error) {
 	return strings.TrimSpace(val) != "", nil
 }
 
-func setAutostartEnabled(on bool, listenAddr string, roots []string, tray bool) error {
+func setAutostartEnabled(on bool, listenAddr, tunnelKind string, roots []string, tray bool) error {
 	if !on {
 		k, err := registry.OpenKey(registry.CURRENT_USER, autostartRegPath, registry.SET_VALUE)
 		if err != nil {
@@ -107,7 +113,13 @@ func setAutostartEnabled(on bool, listenAddr string, roots []string, tray bool) 
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real
 	}
-	cmdLine := buildAutostartCommand(exe, listenAddr, roots, tray)
+	workDir, err := os.Getwd()
+	if err != nil || strings.TrimSpace(workDir) == "" {
+		workDir = filepath.Dir(exe)
+	} else if real, err := filepath.EvalSymlinks(workDir); err == nil {
+		workDir = real
+	}
+	cmdLine := buildAutostartCommand(exe, workDir, listenAddr, tunnelKind, roots, tray)
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, autostartRegPath, registry.SET_VALUE)
 	if err != nil {
 		return err

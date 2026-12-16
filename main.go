@@ -53,6 +53,7 @@ type config struct {
 	redactOutput   bool
 	settingsFile   string
 	tray           bool
+	workdir        string
 	localPort      int
 	shell          string
 	profilesPath   string
@@ -121,9 +122,15 @@ func main() {
 	flag.BoolVar(&cfg.redactOutput, "redact-output", false, "mask credential-shaped strings in tool results before they leave the machine (off by default; enable it in /ui when you need it)")
 	flag.StringVar(&cfg.settingsFile, "settings", filepath.Join(".runtime", "settings.json"), "persisted UI switches (cards, heredoc hint)")
 	flag.BoolVar(&cfg.tray, "tray", false, "show a notification-area icon (open console, toggle public access, stop jobs, quit; auto-enabled when launched with no arguments)")
+	flag.StringVar(&cfg.workdir, "workdir", "", "working directory to switch to before resolving relative paths (used by Windows autostart)")
 	flag.Parse()
 	if len(os.Args) == 1 {
 		cfg.tray = true
+	}
+	if wd := strings.TrimSpace(cfg.workdir); wd != "" {
+		if err := os.Chdir(wd); err != nil {
+			log.Fatalf("workdir %q: %v", wd, err)
+		}
 	}
 	enablePerMonitorDPI()
 
@@ -268,9 +275,9 @@ func main() {
 	if provider, perr := NewTunnelProvider(cfg.tunnelKind, listenPort(cfg.listen)); perr != nil {
 		log.Fatalf("tunnel: %v", perr)
 	} else if provider != nil {
-		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion, listenAddr: cfg.listen, tray: cfg.tray}
+		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion, listenAddr: cfg.listen, tunnelKind: cfg.tunnelKind, tray: cfg.tray}
 	} else {
-		s.ui = &localUI{server: s, version: serverVersion, listenAddr: cfg.listen, tray: cfg.tray}
+		s.ui = &localUI{server: s, version: serverVersion, listenAddr: cfg.listen, tunnelKind: cfg.tunnelKind, tray: cfg.tray}
 	}
 
 	handler := s.routes()
