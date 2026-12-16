@@ -240,11 +240,11 @@ func TestDeleteGuardRejectsOutsideWorkspace(t *testing.T) {
 	s := newTestServer(t)
 	s.guard = newCommandGuard(nil, true)
 	cases := []string{
-		`Remove-Item C:\Users\AlwaysTS\Documents -Recurse -Force`,
+		`Remove-Item C:\Users\User\Documents -Recurse -Force`,
 		`rm -rf "D:\other-project"`,
 		`del \server\share\file.txt`,
 		`rm -rf ../../etc`,
-		`rm -rf /c/Users/AlwaysTS`,
+		`rm -rf /c/Users/User`,
 	}
 	for _, c := range cases {
 		te := s.checkDeleteAllowed(c, "")

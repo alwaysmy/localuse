@@ -147,8 +147,8 @@ resolve against it; absolute paths must still land inside one of them.
 
 ```json
 [
-  { "name": "localuse", "path": "D:\AI\Gemini_plusplus_mcp" },
-  { "name": "usb3", "path": "D:\MyProjects\USB3_FPGA_MGT" }
+  { "name": "localuse", "path": "C:\\projects\\localuse" },
+  { "name": "demo", "path": "C:\\projects\\my-app" }
 ]
 ```
 
@@ -166,20 +166,20 @@ model can discover the names.
 {
   "profiles": [
     {
-      "name": "pi-qwen-a3b",
-      "backend": "pi",
-      "model": "office/group/qwen4-35b-a3b",
-      "description": "Qwen4-35B-A3B routing group. 409k context, reasoning on, cheap.",
-      "tags": ["cheap", "fast", "coding"],
-      "command": ["pi", "-p", "--mode", "text", "--provider", "magpie", "--model", "{model}", "{prompt}"]
+      "name": "omp-fast",
+      "backend": "omp",
+      "model": "example/fast-coding-model",
+      "description": "Fast coding agent via omp CLI.",
+      "tags": ["fast", "coding"],
+      "command": ["omp", "-p", "--mode", "text", "--model", "{model}", "{prompt}"]
     }
   ]
 }
 ```
 
 `description` is shown to the model by `list_models`, so write it as capability
-guidance. The shipped `profiles.json` is an example; it points at a local model router
-and will not work unmodified.
+guidance. Copy `profiles.example.json` to `profiles.json` (git-ignored) and edit
+the model IDs and CLI flags for your machine.
 
 ## Console
 

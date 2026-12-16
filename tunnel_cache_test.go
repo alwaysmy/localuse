@@ -54,7 +54,7 @@ func TestTunnelToggleInvalidatesCache(t *testing.T) {
 }
 
 func TestFunnelStatusParsing(t *testing.T) {
-	const host = "https://desktop-rnh7t8p.taile76c9c.ts.net"
+	const host = "https://machine.example.ts.net"
 	cases := []struct {
 		name      string
 		out       string
@@ -64,8 +64,8 @@ func TestFunnelStatusParsing(t *testing.T) {
 		{
 			// `tailscale serve` only: tailnet-visible, never public.
 			name: "serve only on http",
-			out: "http://desktop-rnh7t8p:8080 (tailnet only)\n" +
-				"http://desktop-rnh7t8p.taile76c9c.ts.net:8080 (tailnet only)\n" +
+			out: "http://machine:8080 (tailnet only)\n" +
+				"http://machine.example.ts.net:8080 (tailnet only)\n" +
 				"|-- / proxy http://127.0.0.1:3080",
 		},
 		{
@@ -78,7 +78,7 @@ func TestFunnelStatusParsing(t *testing.T) {
 			out: "# Funnel on:\n#     - " + host + "\n\n" +
 				host + " (Funnel on)\n" +
 				"|-- / proxy http://127.0.0.1:8787\n\n" +
-				"http://desktop-rnh7t8p:8080 (tailnet only)",
+				"http://machine:8080 (tailnet only)",
 			enabled:   true,
 			publicURL: host,
 		},

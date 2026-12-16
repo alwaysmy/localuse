@@ -1,0 +1,28 @@
+{
+  "profiles": [
+    {
+      "name": "omp-fast",
+      "backend": "omp",
+      "model": "example/fast-coding-model",
+      "description": "Fast coding agent via omp CLI. Replace model and provider with your local or cloud gateway configuration.",
+      "tags": ["fast", "coding", "default"],
+      "command": ["omp", "-p", "--mode", "text", "--model", "{model}", "{prompt}"]
+    },
+    {
+      "name": "codex-default",
+      "backend": "codex",
+      "model": "gpt-5.4",
+      "description": "Non-interactive coding agent via OpenAI Codex CLI (--ephemeral -s workspace-write).",
+      "tags": ["coding", "codex"],
+      "command": ["codex", "exec", "--ephemeral", "-s", "workspace-write", "-m", "{model}", "-c", "model_reasoning_effort=medium", "{prompt}"]
+    },
+    {
+      "name": "pi-default",
+      "backend": "pi",
+      "model": "example/coding-model",
+      "description": "Fallback coding agent via pi CLI.",
+      "tags": ["coding"],
+      "command": ["pi", "-p", "--mode", "text", "--model", "{model}", "{prompt}"]
+    }
+  ]
+}

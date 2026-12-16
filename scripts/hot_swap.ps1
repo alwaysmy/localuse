@@ -8,15 +8,15 @@
   one-shot interactive Windows Scheduled Task so it runs outside the Job Object:
 
     # 1. Build the replacement binary next to localuse.exe (GUI subsystem: no console window)
-    go build -ldflags "-H=windowsgui" -o D:\AI\Gemini_plusplus_mcp\localuse-next.exe .
+    go build -ldflags "-H=windowsgui" -o C:\path\to\localuse\localuse-next.exe .
 
     # 2. Register and trigger the one-shot interactive scheduled task
-    schtasks /CREATE /TN Web2LocalHotSwap /SC ONCE /ST 23:59 /IT /F /TR "pwsh -NoProfile -ExecutionPolicy Bypass -File D:\AI\Gemini_plusplus_mcp\scripts\hot_swap.ps1"
+    schtasks /CREATE /TN Web2LocalHotSwap /SC ONCE /ST 23:59 /IT /F /TR "pwsh -NoProfile -ExecutionPolicy Bypass -File C:\path\to\localuse\scripts\hot_swap.ps1"
     schtasks /RUN /TN Web2LocalHotSwap
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = 'D:\AI\Gemini_plusplus_mcp',
+    [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [string]$BinaryName = 'localuse.exe',
     [string]$NextBinaryName = 'localuse-next.exe',
     [string]$Listen = '127.0.0.1:8787',

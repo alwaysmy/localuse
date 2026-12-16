@@ -83,7 +83,7 @@
 ## 待你操作
 
 1. **开启 Tailscale Funnel**（tailnet 级开关，需要账号所有者在浏览器授权）：
-   打开 `https://login.tailscale.com/f/funnel?node=nj4fe3xJ2z11CNTRL` 批准。
+   打开 Tailscale CLI 打印的 `https://login.tailscale.com/f/funnel?node=<node-id>` 链接批准。
 2. 开启后运行 `scripts/start.ps1`，把打印的 `https://<machine>.<tailnet>.ts.net/mcp/<key>` 填入
    `gemini.google.com/devmode`（Streamable HTTP）。
 3. 在 Task 模式里 `@app` 一次，先让它 `workspace_info`，确认读工具不弹确认。

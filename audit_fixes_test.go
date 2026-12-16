@@ -189,9 +189,9 @@ func TestWorkspaceInfoAgentAddWorkspace(t *testing.T) {
 }
 
 func TestCodexProfilesDoNotUseRemovedFullAutoFlag(t *testing.T) {
-	ps, err := loadProfiles("profiles.json")
+	ps, err := loadProfiles("profiles.example.json")
 	if err != nil {
-		t.Fatalf("load profiles.json: %v", err)
+		t.Fatalf("load profiles.example.json: %v", err)
 	}
 	s := &server{profiles: ps}
 	foundCodex := false
@@ -207,7 +207,7 @@ func TestCodexProfilesDoNotUseRemovedFullAutoFlag(t *testing.T) {
 		}
 	}
 	if !foundCodex {
-		t.Fatal("expected at least one codex profile in profiles.json")
+		t.Fatal("expected at least one codex profile in profiles.example.json")
 	}
 }
 
