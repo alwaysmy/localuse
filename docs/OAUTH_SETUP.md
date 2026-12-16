@@ -40,6 +40,19 @@ Local clients can connect directly to `http://127.0.0.1:8787/mcp` (or `http://<l
    - **Transport**: Streamable HTTP.
    - **Authentication**: OAuth 2.1 (leave Client ID / Client Secret blank — `localuse` uses Dynamic Client Registration + PKCE `S256` with `token_endpoint_auth_method: "none"`).
 
+   > **Gemini: clear any pre-filled credentials first.** In the Gemini app's
+   > *连接到 MCP 服务器* dialog, expand **其他设置 / Additional settings** and check
+   > the **客户端 ID / Client ID** and **客户端密钥 / Client Secret** fields. Gemini
+   > remembers values from previously configured connectors, so a stale ID from
+   > another integration (for example a GitHub OAuth App ID, which looks like
+   > `Ov23li…`) is often already sitting in the box. **Clear both fields** before
+   > clicking **下一步**. A non-empty Client ID switches Gemini into manual
+   > registration mode, and it will send that ID to `/oauth/authorize` — where
+   > this server rejects it with `invalid_request: unregistered client_id or
+   > redirect_uri`, because it never issued that ID. With both fields empty,
+   > Gemini registers dynamically and everything works. See
+   > [Troubleshooting](#6-troubleshooting) if it still fails.
+
 3. **Approve in your browser**:
    - The client sends a request to `/mcp`, receives `401 Unauthorized` with `WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource"` (and `error="invalid_token"` when a stale/invalid Bearer token was sent), discovers `/oauth/register`, `/oauth/authorize`, and `/oauth/token`, and opens the consent page in your browser.
    - If the client sends an RFC 8707 `resource` parameter, it must match the MCP endpoint URL (`https://<host>/mcp` or, on direct loopback, `http://<listen>/mcp`).
@@ -73,6 +86,37 @@ Local clients can connect directly to `http://127.0.0.1:8787/mcp` (or `http://<l
 
 ## 6. Troubleshooting
 
+- **`invalid_request: unregistered client_id or redirect_uri`** on `/oauth/authorize`:
+  the client presented a `client_id` this server never issued. This almost always
+  means the client skipped dynamic registration and reused a credential from a
+  previous integration — see the Gemini note in section 3. Check
+  `.runtime/audit.jsonl` for an `oauth_authorize` event with
+  `"code":"unregistered_client"`: it records both the rejected `client_id` and
+  the `redirect_uri` the client wanted, which tells you which half did not match.
+  If there is no `oauth_register` event at all around the same time, the client
+  never attempted registration.
 - **Pairing code locked out**: After 6 consecutive wrong pairing codes, authorization is temporarily locked for 5 minutes. Click **重新生成配对码** in `/ui` to generate a fresh code and clear the lockout immediately.
 - **`invalid_target` / `resource mismatch`**: Ensure the client is configured with `https://<host>/mcp` (matching the public URL shown in `/ui`), not `/mcp/<key>` or a different host.
 - **Client stuck on old URL key**: Existing `/mcp/<key>` integrations keep working unchanged; you can migrate to `/mcp` at your own pace and later rotate the legacy key in `/ui` if you want to retire it.
+
+## 7. OAuth Audit Events
+
+Every OAuth decision is written to `.runtime/audit.jsonl`, because a failed
+authorization never reaches `/mcp` and would otherwise leave no server-side
+trace at all. Events are `oauth_register`, `oauth_authorize`, `oauth_token` and
+`oauth_revoke`; each carries `client_id`, a `code` naming the outcome, and `ok`.
+
+| `code` | Meaning |
+|---|---|
+| `registered` | Client registered; `detail` holds `<name> -> <redirect_uris>` |
+| `invalid_redirect_uri` | Registration rejected; `detail` holds the offending URI |
+| `unregistered_client` | Authorization requested with an unknown client_id; `detail` holds the `redirect_uri` |
+| `consent_shown` / `code_issued` | Consent page served / authorization code issued |
+| `pairing_rejected` / `pairing_locked` | Wrong pairing code / lockout after 6 failures |
+| `token_issued` / `token_refreshed` | Code exchanged / refresh token rotated |
+| `code_replay`, `refresh_replay` | Reuse detected; the grant was revoked |
+| `pkce_failed`, `invalid_or_expired_code`, `client_or_redirect_mismatch`, `resource_mismatch` | Token exchange rejected |
+
+Tokens, authorization codes, PKCE verifiers and client secrets are **never**
+logged. Where a credential has to be identifiable for correlation, only a
+12-character SHA-256 prefix is stored in the `credential` field.

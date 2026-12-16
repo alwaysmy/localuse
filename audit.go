@@ -31,6 +31,15 @@ type auditRecord struct {
 	OK         bool   `json:"ok"`
 	Duration   int64  `json:"duration_ms"`
 
+	// Credential is a short hash prefix of whatever the caller presented on an
+	// OAuth endpoint (client_id, code or token), so repeated attempts can be
+	// correlated without storing a usable secret. Never the value itself.
+	Credential string `json:"credential,omitempty"`
+
+	// Detail is non-secret diagnostic context for an OAuth decision, such as
+	// the redirect_uri a client registered with.
+	Detail string `json:"detail,omitempty"`
+
 	// Used only by the separate media download log.
 	Args  json.RawMessage `json:"args,omitempty"`
 	Error string          `json:"error,omitempty"`
@@ -148,4 +157,35 @@ func (s *server) writeAudit(rec auditRecord) {
 	if s.audit != nil {
 		s.audit.Write(rec)
 	}
+}
+
+// oauthAudit records an OAuth endpoint decision. These events carry the
+// client_id, the outcome, and enough detail to diagnose a failed connection —
+// never the token, authorization code, PKCE verifier or client secret itself.
+// Without them an operator whose client fails to authorize has no server-side
+// evidence that the request ever arrived: the failure happens before any /mcp
+// call, so nothing else in the log would show it.
+func (s *server) oauthAudit(event, clientID, detail, code string, ok bool) {
+	s.writeAudit(auditRecord{
+		Event:    event,
+		ClientID: clientID,
+		Code:     code,
+		Detail:   truncate(detail, 200),
+		OK:       ok,
+	})
+}
+
+// oauthAuditCredential is oauthAudit for values that must not be stored in the
+// clear. It records a short hash prefix so two attempts presenting the same
+// value can be correlated without keeping anything usable.
+func (s *server) oauthAuditCredential(event, clientID, credential, code string, ok bool) {
+	rec := auditRecord{Event: event, ClientID: clientID, Code: code, OK: ok}
+	if credential != "" {
+		sum := hashToken(credential)
+		if len(sum) > 12 {
+			sum = sum[:12]
+		}
+		rec.Credential = sum
+	}
+	s.writeAudit(rec)
 }

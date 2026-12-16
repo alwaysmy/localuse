@@ -129,6 +129,16 @@ with the 6-digit pairing code in `/ui`) or `https://<machine>.<tailnet>.ts.net/m
 Register it in Gemini at `gemini.google.com/devmode` (or Settings → Connected Apps),
 transport **Streamable HTTP**, then mention `@<app name>` once per new chat.
 
+**Clear the pre-filled credentials.** The dialog has a collapsible **其他设置 /
+Additional settings** section holding **客户端 ID** and **客户端密钥**. Gemini
+remembers values from other connectors, so a stale ID — typically a GitHub OAuth
+App ID such as `Ov23li…` — is often already in the box. A non-empty Client ID
+puts Gemini in manual-registration mode and it will present that ID to
+`/oauth/authorize`, which rejects it with `unregistered client_id or
+redirect_uri` because this server never issued it. **Empty both fields** and
+Gemini registers dynamically instead. Details and the audit events to check are
+in [docs/OAUTH_SETUP.md](docs/OAUTH_SETUP.md).
+
 ## Workspaces
 
 Every file tool takes an optional `workspace` argument naming one of the configured

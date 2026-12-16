@@ -615,25 +615,32 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		ResponseTypes           []string `json:"response_types"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.oauthAudit("oauth_register", "", "", "invalid_client_metadata", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON body")
 		return
 	}
 	if err := validateRedirectURIs(req.RedirectURIs); err != nil {
+		// The redirect_uri is the most common reason a hosted client fails
+		// here, so record which one was rejected (it is not a secret).
+		s.oauthAudit("oauth_register", "", strings.Join(req.RedirectURIs, " "), "invalid_redirect_uri", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 		return
 	}
 	if req.TokenEndpointAuthMethod != "" && req.TokenEndpointAuthMethod != "none" {
+		s.oauthAudit("oauth_register", "", req.TokenEndpointAuthMethod, "invalid_client_metadata", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only token_endpoint_auth_method=none is supported")
 		return
 	}
 	for _, gt := range req.GrantTypes {
 		if gt != "authorization_code" && gt != "refresh_token" {
+			s.oauthAudit("oauth_register", "", gt, "invalid_client_metadata", false)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported grant_type in client metadata")
 			return
 		}
 	}
 	for _, rt := range req.ResponseTypes {
 		if rt != "code" {
+			s.oauthAudit("oauth_register", "", rt, "invalid_client_metadata", false)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported response_type in client metadata")
 			return
 		}
@@ -679,6 +686,9 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	st.clients[client.ClientID] = client
 	st.saveLocked()
 	st.mu.Unlock()
+
+	s.oauthAudit("oauth_register", client.ClientID,
+		client.ClientName+" -> "+strings.Join(client.RedirectURI, " "), "registered", true)
 
 	writeOAuthJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  client.ClientID,
@@ -892,6 +902,7 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 	}
 	q := r.URL.Query()
 	if q.Get("response_type") != "code" {
+		s.oauthAudit("oauth_authorize", q.Get("client_id"), "", "unsupported_response_type", false)
 		writeOAuthError(w, http.StatusBadRequest, "unsupported_response_type", "response_type must be code")
 		return
 	}
@@ -902,10 +913,12 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 	resource := q.Get("resource")
 	state := q.Get("state")
 	if challenge == "" || method != "S256" {
+		s.oauthAudit("oauth_authorize", clientID, "", "pkce_required", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "PKCE with code_challenge_method=S256 is required")
 		return
 	}
 	if len(challenge) < 43 || len(challenge) > 128 || !isBase64URL(challenge) {
+		s.oauthAudit("oauth_authorize", clientID, "", "invalid_code_challenge", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid code_challenge")
 		return
 	}
@@ -915,11 +928,18 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 	client, ok := s.oauthClientValidLocked(clientID, redirectURI)
 	if !ok {
 		st.mu.Unlock()
+		// This is the failure a hosted client hits when it reuses a client_id
+		// the server never issued (a stale value auto-filled from an earlier
+		// integration, for example). Log both halves: the presented client_id
+		// and the redirect_uri it wanted, so the operator can see which one
+		// did not match instead of guessing.
+		s.oauthAudit("oauth_authorize", clientID, redirectURI, "unregistered_client", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "unregistered client_id or redirect_uri")
 		return
 	}
 	if resource != "" && !s.resourceMatches(r, resource) {
 		st.mu.Unlock()
+		s.oauthAudit("oauth_authorize", clientID, resource, "invalid_target", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource does not match this server")
 		return
 	}
@@ -955,6 +975,8 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 	}
 	st.pending[csrf] = p
 	st.mu.Unlock()
+
+	s.oauthAudit("oauth_authorize", clientID, redirectURI, "consent_shown", true)
 
 	data := map[string]string{
 		"csrf":        csrf,
@@ -1034,6 +1056,7 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if remaining == 0 {
 			w.WriteHeader(http.StatusTooManyRequests)
+			s.oauthAudit("oauth_authorize", client.ClientID, "", "pairing_locked", false)
 			_ = oauthErrorTemplate.Execute(w, map[string]string{
 				"message":   "配对码连续输错次数过多，授权已临时锁定 5 分钟。请在 /ui 点击「重新生成配对码」解除锁定。",
 				"remaining": "0",
@@ -1041,6 +1064,7 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 			return
 		}
 		w.WriteHeader(http.StatusBadRequest)
+		s.oauthAudit("oauth_authorize", client.ClientID, "", "pairing_rejected", false)
 		_ = oauthConsentTemplate.Execute(w, map[string]string{
 			"csrf":        csrf,
 			"clientName":  clientName,
@@ -1082,6 +1106,7 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 		q.Set("state", pending.State)
 	}
 	loc.RawQuery = q.Encode()
+	s.oauthAudit("oauth_authorize", pending.ClientID, pending.RedirectURI, "code_issued", true)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, loc.String(), http.StatusFound)
 }
@@ -1119,10 +1144,12 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	clientID := r.Form.Get("client_id")
 	resource := r.Form.Get("resource")
 	if code == "" || verifier == "" || redirectURI == "" || clientID == "" {
+		s.oauthAudit("oauth_token", clientID, "", "missing_parameters", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, client_id, redirect_uri and code_verifier are required")
 		return
 	}
 	if len(verifier) < 43 || len(verifier) > 128 || !isPKCEVerifier(verifier) {
+		s.oauthAudit("oauth_token", clientID, "", "invalid_code_verifier", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid code_verifier")
 		return
 	}
@@ -1146,18 +1173,22 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		st.saveLocked()
+		s.oauthAuditCredential("oauth_token", clientID, code, "code_replay", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code has already been used")
 		return
 	}
 	if !ok || rec.ExpiresAt <= now {
+		s.oauthAuditCredential("oauth_token", clientID, code, "invalid_or_expired_code", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired authorization code")
 		return
 	}
 	if rec.ClientID != clientID || rec.RedirectURI != redirectURI {
+		s.oauthAudit("oauth_token", clientID, redirectURI, "client_or_redirect_mismatch", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id or redirect_uri mismatch")
 		return
 	}
 	if resource != "" && rec.Resource != "" && strings.TrimSuffix(resource, "/") != strings.TrimSuffix(rec.Resource, "/") {
+		s.oauthAudit("oauth_token", clientID, resource, "resource_mismatch", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")
 		return
 	}
@@ -1165,6 +1196,7 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256([]byte(verifier))
 	computed := base64.RawURLEncoding.EncodeToString(sum[:])
 	if subtle.ConstantTimeCompare([]byte(computed), []byte(rec.CodeChallenge)) != 1 {
+		s.oauthAudit("oauth_token", clientID, "", "pkce_failed", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 		return
 	}
@@ -1203,6 +1235,8 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	st.revokedCodes[hash] = now
 	st.saveLocked()
 
+	s.oauthAudit("oauth_token", rec.ClientID, "", "token_issued", true)
+
 	writeOAuthJSON(w, http.StatusOK, map[string]any{
 		"access_token":  access,
 		"token_type":    "Bearer",
@@ -1235,6 +1269,7 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		// revokes the entire grant family immediately.
 		st.deleteGrantLocked(rec.GrantID)
 		st.saveLocked()
+		s.oauthAuditCredential("oauth_token", clientID, refresh, "refresh_replay", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token has already been rotated; grant revoked")
 		return
 	}
@@ -1246,10 +1281,12 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if grant == nil || grant.RefreshesAt <= now {
+		s.oauthAuditCredential("oauth_token", clientID, refresh, "invalid_refresh", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired refresh token")
 		return
 	}
 	if clientID != "" && grant.ClientID != clientID {
+		s.oauthAudit("oauth_token", clientID, "", "refresh_client_mismatch", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
@@ -1277,6 +1314,7 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	grant.LastUsedAt = now
 	st.putGrantLocked(grant)
 	st.saveLocked()
+	s.oauthAudit("oauth_token", grant.ClientID, "", "token_refreshed", true)
 	writeOAuthJSON(w, http.StatusOK, map[string]any{
 		"access_token":  access,
 		"token_type":    "Bearer",
@@ -1325,6 +1363,7 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		st.saveLocked()
 	}
 	// RFC 7009: always 200, even for unknown tokens.
+	s.oauthAuditCredential("oauth_revoke", "", token, "revoked", changed)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 }
