@@ -118,8 +118,9 @@ func handleFindFiles(ctx context.Context, s *server, args json.RawMessage) (tool
 	if query == "" {
 		return toolOutput{}, errf("invalid_args", "query is required")
 	}
-	if s.everything == nil {
-		return toolOutput{}, errf("everything_disabled", "Everything search is not configured; start the server with -everything-url http://127.0.0.1:23333")
+	ev := s.currentEverything()
+	if ev == nil {
+		return toolOutput{}, errf("everything_disabled", "Everything search is not configured; set Everything URL in /ui or start with -everything-url http://127.0.0.1:23333")
 	}
 	if a.MaxResults <= 0 {
 		a.MaxResults = 50
@@ -132,7 +133,7 @@ func handleFindFiles(ctx context.Context, s *server, args json.RawMessage) (tool
 	searchCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
-	res, err := s.everything.search(searchCtx, query, a.MaxResults)
+	res, err := ev.search(searchCtx, query, a.MaxResults)
 	if err != nil {
 		return toolOutput{}, errf("everything_failed", "%v", err)
 	}

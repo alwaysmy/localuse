@@ -897,8 +897,8 @@ func handleListModels(ctx context.Context, s *server, args json.RawMessage) (too
 			Enabled:     p.isEnabled(),
 		})
 	}
-	if s.magpie != nil {
-		cat := s.magpie.Models(ctx, false)
+	if mp := s.currentMagpie(); mp != nil {
+		cat := mp.Models(ctx, false)
 		filtered := filterMagpieModels(cat.Models, a.Query, a.Limit)
 		out.Magpie = &magpieSummary{
 			URL:       cat.URL,

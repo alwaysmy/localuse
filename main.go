@@ -61,36 +61,37 @@ type config struct {
 }
 
 type server struct {
-	roots         []string
-	keyMu         sync.RWMutex
-	key           string
-	keyPath       string
-	clientsPath   string
-	oauthPath     string
-	oauthMu       sync.Mutex
-	oauth         *oauthStore
-	pairingMu     sync.Mutex
-	pairing       *oauthPairing
-	auditPath     string
-	logPath       string
-	maxBody       int64
-	audit         *auditLog
-	jobs          *jobManager
-	guard         *commandGuard
-	shell         string
-	everything    *everythingClient
-	magpie        *magpieClient
-	workspaces    *workspaceStore
-	settings      *runtimeSettings
-	profiles      *profileStore
-	patchMu       sync.Mutex
-	started       time.Time
-	tools         []*toolSpec
-	toolsByName   map[string]*toolSpec
-	ui            *localUI
-	blobs         *blobStore
-	publicMu      sync.RWMutex
-	lastPublicURL string
+	roots          []string
+	keyMu          sync.RWMutex
+	key            string
+	keyPath        string
+	clientsPath    string
+	oauthPath      string
+	oauthMu        sync.Mutex
+	oauth          *oauthStore
+	pairingMu      sync.Mutex
+	pairing        *oauthPairing
+	auditPath      string
+	logPath        string
+	maxBody        int64
+	audit          *auditLog
+	jobs           *jobManager
+	guard          *commandGuard
+	shell          string
+	integrationsMu sync.RWMutex
+	everything     *everythingClient
+	magpie         *magpieClient
+	workspaces     *workspaceStore
+	settings       *runtimeSettings
+	profiles       *profileStore
+	patchMu        sync.Mutex
+	started        time.Time
+	tools          []*toolSpec
+	toolsByName    map[string]*toolSpec
+	ui             *localUI
+	blobs          *blobStore
+	publicMu       sync.RWMutex
+	lastPublicURL  string
 }
 
 func main() {
@@ -114,7 +115,7 @@ func main() {
 	flag.StringVar(&cfg.shell, "shell", "pwsh", "shell for the shell tool: pwsh or bash")
 	flag.StringVar(&cfg.profilesPath, "profiles", "profiles.json", "path to profiles.json (missing file = feature disabled)")
 	flag.StringVar(&cfg.tunnelKind, "tunnel", "tailscale", "tunnel provider for the console: tailscale or none")
-	flag.StringVar(&cfg.everythingURL, "everything-url", "http://127.0.0.1:23333", "Everything HTTP server used by find_files; empty disables the tool")
+	flag.StringVar(&cfg.everythingURL, "everything-url", defaultEverythingURL, "Everything HTTP server used by find_files; empty disables the tool")
 	flag.StringVar(&cfg.magpieURL, "magpie-url", defaultMagpieURL, "Magpie gateway base URL for dynamic model discovery; empty disables")
 	flag.StringVar(&cfg.workspacesFile, "workspaces", "workspaces.json", "workspace list persisted here (missing file = use -root entries)")
 	flag.StringVar(&cfg.cardTools, "card-tools", "", "comma-separated tools that should show a client Allow/Deny card, or * for all (default none)")
@@ -230,6 +231,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("settings: %v", err)
 	}
+	settings.seedIntegrations(cfg.everythingURL, cfg.magpieURL)
 
 	workspaces, err := loadWorkspaces(cfg.workspacesFile, cfg.roots)
 	if err != nil {
@@ -256,19 +258,13 @@ func main() {
 		jobs:        jobs,
 		guard:       newCommandGuard(denyPatterns, !noDefaultDeny),
 		shell:       cfg.shell,
-		everything:  newEverythingClient(cfg.everythingURL),
-		magpie:      newMagpieClient(cfg.magpieURL),
 		workspaces:  workspaces,
 		settings:    settings,
 		profiles:    profiles,
 		started:     time.Now(),
 		blobs:       newBlobStore(),
 	}
-	s.tools = buildTools(cfg.shell, s.everything != nil)
-	s.toolsByName = make(map[string]*toolSpec, len(s.tools))
-	for _, t := range s.tools {
-		s.toolsByName[t.Name] = t
-	}
+	s.applyIntegrations(settings.getIntegrations())
 
 	// The console is optional: without a tunnel provider the UI still renders,
 	// just with the public-access controls disabled.
@@ -408,12 +404,57 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"approval_cards": s.settings.cardTools(),
 		"heredoc_hint":   s.settings != nil && s.settings.heredocEnabled(),
 		"redact_output":  s.settings == nil || s.settings.redactEnabled(),
-		"tools":          len(s.tools),
+		"tools":          len(s.currentTools()),
 		"shell":          s.shell,
 		"log_file":       s.logPath,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *server) currentEverything() *everythingClient {
+	s.integrationsMu.RLock()
+	defer s.integrationsMu.RUnlock()
+	return s.everything
+}
+
+func (s *server) currentMagpie() *magpieClient {
+	s.integrationsMu.RLock()
+	defer s.integrationsMu.RUnlock()
+	return s.magpie
+}
+
+func (s *server) currentTools() []*toolSpec {
+	s.integrationsMu.RLock()
+	defer s.integrationsMu.RUnlock()
+	return s.tools
+}
+
+func (s *server) lookupTool(name string) (*toolSpec, bool) {
+	s.integrationsMu.RLock()
+	defer s.integrationsMu.RUnlock()
+	t, ok := s.toolsByName[name]
+	return t, ok
+}
+
+// applyIntegrations swaps the live Everything and Magpie clients and rebuilds
+// the advertised MCP tool list atomically so toggling everything_url shows or
+// hides find_files without restarting the server.
+func (s *server) applyIntegrations(c integrationsConfig) {
+	c = normalizeIntegrationsConfig(c)
+	ev := newEverythingClient(c.EverythingURL)
+	mp := newMagpieClient(c.MagpieURL)
+	tools := buildTools(s.shell, ev != nil)
+	byName := make(map[string]*toolSpec, len(tools))
+	for _, t := range tools {
+		byName[t.Name] = t
+	}
+	s.integrationsMu.Lock()
+	s.everything = ev
+	s.magpie = mp
+	s.tools = tools
+	s.toolsByName = byName
+	s.integrationsMu.Unlock()
 }
 
 // currentKey returns the active URL key. It is mutable so the tray can rotate it
@@ -830,8 +871,9 @@ func (s *server) dispatchRPC(req rpcRequest) *rpcResponse {
 		return &rpcResponse{ID: req.ID, Result: map[string]any{}}
 
 	case "tools/list":
-		tools := make([]map[string]any, 0, len(s.tools))
-		for _, t := range s.tools {
+		curTools := s.currentTools()
+		tools := make([]map[string]any, 0, len(curTools))
+		for _, t := range curTools {
 			tools = append(tools, map[string]any{
 				"name":        t.Name,
 				"title":       t.Title,
@@ -856,7 +898,7 @@ func (s *server) toolCall(req rpcRequest, parent context.Context) *rpcResponse {
 		s.auditRequest(parent, auditRecord{Event: "mcp_rejected", Method: "tools/call", Code: "invalid_params"})
 		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
 	}
-	tool, ok := s.toolsByName[p.Name]
+	tool, ok := s.lookupTool(p.Name)
 	if !ok {
 		s.auditRequest(parent, auditRecord{Event: "mcp_rejected", Method: "tools/call", Code: "unknown_tool"})
 		return &rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool: " + p.Name}}

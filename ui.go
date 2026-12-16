@@ -68,31 +68,32 @@ type uiMagpieSummary struct {
 }
 
 type uiState struct {
-	Name               string           `json:"name"`
-	Version            string           `json:"version"`
-	Uptime             string           `json:"uptime"`
-	ListenAddr         string           `json:"listen_addr"`
-	Roots              []string         `json:"roots"`
-	Workspaces         []workspaceEntry `json:"workspaces"`
-	Shell              string           `json:"shell"`
-	Tools              []uiTool         `json:"tools"`
-	KeyMasked          string           `json:"key_masked"`
-	Tunnel             *tunnelStatus    `json:"tunnel,omitempty"`
-	Jobs               []jobSummary     `json:"jobs"`
-	Profiles           []string         `json:"profiles"`
-	ProfileDetails     []uiProfile      `json:"profile_details"`
-	Magpie             *uiMagpieSummary `json:"magpie,omitempty"`
-	Settings           map[string]bool  `json:"settings"`
-	PromptPresets      []uiPromptPreset `json:"prompt_presets"`
-	CustomPrompt       string           `json:"custom_prompt"`
-	Network            networkConfig    `json:"network"`
-	Media              mediaConfig      `json:"media"`
-	EffectivePublicURL string           `json:"effective_public_url"`
-	EffectiveBlobURL   string           `json:"effective_blob_url"`
-	CardTools          []string         `json:"card_tools"`
-	OAuthEndpoint      string           `json:"oauth_endpoint"`
-	PairingWindow      *uiPairingWindow `json:"pairing_window,omitempty"`
-	AutostartSupported bool             `json:"autostart_supported"`
+	Name               string             `json:"name"`
+	Version            string             `json:"version"`
+	Uptime             string             `json:"uptime"`
+	ListenAddr         string             `json:"listen_addr"`
+	Roots              []string           `json:"roots"`
+	Workspaces         []workspaceEntry   `json:"workspaces"`
+	Shell              string             `json:"shell"`
+	Tools              []uiTool           `json:"tools"`
+	KeyMasked          string             `json:"key_masked"`
+	Tunnel             *tunnelStatus      `json:"tunnel,omitempty"`
+	Jobs               []jobSummary       `json:"jobs"`
+	Profiles           []string           `json:"profiles"`
+	ProfileDetails     []uiProfile        `json:"profile_details"`
+	Magpie             *uiMagpieSummary   `json:"magpie,omitempty"`
+	Settings           map[string]bool    `json:"settings"`
+	PromptPresets      []uiPromptPreset   `json:"prompt_presets"`
+	CustomPrompt       string             `json:"custom_prompt"`
+	Network            networkConfig      `json:"network"`
+	Media              mediaConfig        `json:"media"`
+	Integrations       integrationsConfig `json:"integrations"`
+	EffectivePublicURL string             `json:"effective_public_url"`
+	EffectiveBlobURL   string             `json:"effective_blob_url"`
+	CardTools          []string           `json:"card_tools"`
+	OAuthEndpoint      string             `json:"oauth_endpoint"`
+	PairingWindow      *uiPairingWindow   `json:"pairing_window,omitempty"`
+	AutostartSupported bool               `json:"autostart_supported"`
 }
 
 type uiPairingWindow struct {
@@ -156,6 +157,7 @@ func (u *localUI) state() uiState {
 		CustomPrompt:       s.settings.getCustomPrompt(),
 		Network:            s.settings.getNetwork(),
 		Media:              s.settings.getMedia(),
+		Integrations:       s.settings.getIntegrations(),
 		EffectivePublicURL: s.publicBaseURL(),
 		EffectiveBlobURL:   s.blobBaseURL(),
 		CardTools:          s.settings.cardTools(),
@@ -165,7 +167,7 @@ func (u *localUI) state() uiState {
 		Shell:              s.shell,
 		KeyMasked:          maskKey(s.currentKey()),
 	}
-	for _, t := range s.tools {
+	for _, t := range s.currentTools() {
 		st.Tools = append(st.Tools, uiTool{
 			Name:        t.Name,
 			ReadOnly:    t.ReadOnly,
@@ -194,8 +196,8 @@ func (u *localUI) state() uiState {
 			Available:   backendAvailable(p),
 		})
 	}
-	if s.magpie != nil {
-		cat := s.magpie.Models(context.Background(), false)
+	if mp := s.currentMagpie(); mp != nil {
+		cat := mp.Models(context.Background(), false)
 		st.Magpie = &uiMagpieSummary{
 			URL:       cat.URL,
 			Connected: cat.Connected,
@@ -402,18 +404,19 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ApprovalCards          *[]string        `json:"approval_cards"`
-		HeredocHint            *bool            `json:"heredoc_hint"`
-		RedactOutput           *bool            `json:"redact_output"`
-		AllowExternalPaths     *bool            `json:"allow_external_paths"`
-		AllowAgentAddWorkspace *bool            `json:"allow_agent_add_workspace"`
-		AllowLegacyURLKey      *bool            `json:"allow_legacy_url_key"`
-		RequirePairingWindow   *bool            `json:"require_pairing_window"`
-		Autostart              *bool            `json:"autostart"`
-		PromptPresets          *map[string]bool `json:"prompt_presets"`
-		CustomPrompt           *string          `json:"custom_prompt"`
-		Network                *networkConfig   `json:"network"`
-		Media                  *mediaConfig     `json:"media"`
+		ApprovalCards          *[]string           `json:"approval_cards"`
+		HeredocHint            *bool               `json:"heredoc_hint"`
+		RedactOutput           *bool               `json:"redact_output"`
+		AllowExternalPaths     *bool               `json:"allow_external_paths"`
+		AllowAgentAddWorkspace *bool               `json:"allow_agent_add_workspace"`
+		AllowLegacyURLKey      *bool               `json:"allow_legacy_url_key"`
+		RequirePairingWindow   *bool               `json:"require_pairing_window"`
+		Autostart              *bool               `json:"autostart"`
+		PromptPresets          *map[string]bool    `json:"prompt_presets"`
+		CustomPrompt           *string             `json:"custom_prompt"`
+		Network                *networkConfig      `json:"network"`
+		Media                  *mediaConfig        `json:"media"`
+		Integrations           *integrationsConfig `json:"integrations"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
@@ -493,6 +496,13 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+	}
+	if req.Integrations != nil {
+		if err := u.server.settings.setIntegrations(*req.Integrations); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		u.server.applyIntegrations(u.server.settings.getIntegrations())
 	}
 	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
 }
@@ -666,12 +676,13 @@ func (u *localUI) handleMagpieModels(w http.ResponseWriter, r *http.Request) {
 	if !guardUI(w, r) {
 		return
 	}
-	if u.server.magpie == nil {
+	mp := u.server.currentMagpie()
+	if mp == nil {
 		writeJSON(w, magpieCatalog{Connected: false, Error: "magpie integration disabled"})
 		return
 	}
 	refresh := r.URL.Query().Get("refresh") == "1"
-	cat := u.server.magpie.Models(r.Context(), refresh)
+	cat := mp.Models(r.Context(), refresh)
 	writeJSON(w, cat)
 }
 

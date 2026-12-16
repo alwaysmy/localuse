@@ -569,6 +569,24 @@ const uiPageHTML = `<!doctype html>
       <!-- ===== VIEW: SECURITY & TOOLS ===== -->
       <section class="view" id="view-security">
         <section class="card">
+          <div class="card-h"><h2>本地服务集成（Everything / Magpie）</h2><span class="toast" id="int-msg"></span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:12px">
+            <div class="field">
+              <label for="int-everything-url">Everything HTTP 服务地址（供 <code>find_files</code> 使用，留空则禁用并隐藏该工具）</label>
+              <input type="text" id="int-everything-url" placeholder="http://127.0.0.1:23333">
+            </div>
+            <div class="field">
+              <label for="int-magpie-url">Magpie 模型网关地址（供 <code>list_models</code> 与模型选择器使用，留空则禁用）</label>
+              <input type="text" id="int-magpie-url" placeholder="http://127.0.0.1:3425">
+            </div>
+            <div class="row" style="justify-content:space-between">
+              <span class="muted">保存后立即热更新，无需重启服务；配置持久化到 <code>.runtime/settings.json</code>。</span>
+              <button class="btn btn-primary btn-sm" id="btn-save-integrations">保存集成配置</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
           <div class="card-h"><h2>出站脱敏</h2><span class="muted">立即生效，无需重启</span></div>
           <div class="card-b">
             <label class="switch">
@@ -904,6 +922,11 @@ function render(s) {
     $('media-ttl').value = String(media.blob_ttl_sec || 60);
     $('media-uses').value = String(media.blob_max_uses || 1);
     $('media-inline').value = String(media.inline_image_kib !== undefined ? media.inline_image_kib : 3072);
+  }
+  var integ = s.integrations || {};
+  if (!window._intDirty && $('int-everything-url') && $('int-magpie-url') && document.activeElement !== $('int-everything-url') && document.activeElement !== $('int-magpie-url')) {
+    $('int-everything-url').value = integ.everything_url || '';
+    $('int-magpie-url').value = integ.magpie_url || '';
   }
 }
 
@@ -1664,6 +1687,35 @@ $('btn-save-media').onclick = function () {
     }
   }, 'media-msg', '媒体通道配置已保存并立即生效');
 };
+['int-everything-url', 'int-magpie-url'].forEach(function (id) {
+  if ($(id)) { $(id).oninput = function () { window._intDirty = true; }; }
+});
+if ($('btn-save-integrations')) {
+  $('btn-save-integrations').onclick = function () {
+    window._intDirty = false;
+    fetch('/ui/api/settings', {
+      method: 'POST',
+      headers: UI_HEADERS,
+      body: JSON.stringify({
+        integrations: {
+          everything_url: $('int-everything-url').value.trim(),
+          magpie_url: $('int-magpie-url').value.trim()
+        }
+      })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.ok) {
+          toast('int-msg', '集成配置已保存并立即生效', true);
+          if (res.state) { render(res.state); }
+          loadMagpieModels(true);
+        } else {
+          toast('int-msg', res.error || '保存失败', false);
+        }
+      })
+      .catch(function () { toast('int-msg', '请求失败', false); });
+  };
+}
 $('btn-cancel-all').onclick = function () {
   fetch('/ui/api/jobs/cancel-all', { method: 'POST', headers: UI_HEADERS })
     .then(function (r) { return r.json(); })

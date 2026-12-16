@@ -118,16 +118,41 @@ func normalizeMediaConfig(c mediaConfig) mediaConfig {
 	return c
 }
 
+const defaultEverythingURL = "http://127.0.0.1:23333"
+
+// integrationsConfig holds runtime-editable local service URLs. An empty URL
+// explicitly disables that integration (e.g. hiding find_files when
+// everything_url is empty).
+type integrationsConfig struct {
+	EverythingURL string `json:"everything_url"`
+	MagpieURL     string `json:"magpie_url"`
+}
+
+func defaultIntegrationsConfig() integrationsConfig {
+	return integrationsConfig{
+		EverythingURL: defaultEverythingURL,
+		MagpieURL:     defaultMagpieURL,
+	}
+}
+
+func normalizeIntegrationsConfig(c integrationsConfig) integrationsConfig {
+	c.EverythingURL = strings.TrimRight(strings.TrimSpace(c.EverythingURL), "/")
+	c.MagpieURL = strings.TrimRight(strings.TrimSpace(c.MagpieURL), "/")
+	return c
+}
+
 // runtimeSettings are the operator switches the local console can flip live.
 // They are persisted to a JSON file so a restart does not undo them.
 type runtimeSettings struct {
-	mu           sync.RWMutex
-	cards        map[string]bool // tool names that should advertise destructiveHint
-	presets      map[string]bool // enabled preset prompt IDs
-	customPrompt string
-	network      networkConfig
-	media        mediaConfig
-	file         string
+	mu              sync.RWMutex
+	cards           map[string]bool // tool names that should advertise destructiveHint
+	presets         map[string]bool // enabled preset prompt IDs
+	customPrompt    string
+	network         networkConfig
+	media           mediaConfig
+	integrations    integrationsConfig
+	hasIntegrations bool
+	file            string
 
 	// redactOutput masks credential-shaped strings in tool results before they
 	// leave the machine. Off means the model sees raw file content.
@@ -161,11 +186,12 @@ func newRuntimeSettings(file string) *runtimeSettings {
 		presets[p.ID] = p.DefaultOn
 	}
 	rs := &runtimeSettings{
-		cards:   map[string]bool{},
-		presets: presets,
-		network: defaultNetworkConfig(),
-		media:   defaultMediaConfig(),
-		file:    file,
+		cards:        map[string]bool{},
+		presets:      presets,
+		network:      defaultNetworkConfig(),
+		media:        defaultMediaConfig(),
+		integrations: defaultIntegrationsConfig(),
+		file:         file,
 	}
 	rs.allowAgentAddWorkspace.Store(true)
 	rs.allowLegacyURLKey.Store(true)
@@ -174,17 +200,18 @@ func newRuntimeSettings(file string) *runtimeSettings {
 }
 
 type settingsDocument struct {
-	ApprovalCards          []string        `json:"approval_cards"`
-	HeredocHint            *bool           `json:"heredoc_hint,omitempty"`
-	RedactOutput           *bool           `json:"redact_output,omitempty"`
-	AllowExternalPaths     *bool           `json:"allow_external_paths,omitempty"`
-	AllowAgentAddWorkspace *bool           `json:"allow_agent_add_workspace,omitempty"`
-	AllowLegacyURLKey      *bool           `json:"allow_legacy_url_key,omitempty"`
-	RequirePairingWindow   *bool           `json:"require_pairing_window,omitempty"`
-	PromptPresets          map[string]bool `json:"prompt_presets,omitempty"`
-	CustomPrompt           string          `json:"custom_prompt,omitempty"`
-	Network                *networkConfig  `json:"network,omitempty"`
-	Media                  *mediaConfig    `json:"media,omitempty"`
+	ApprovalCards          []string            `json:"approval_cards"`
+	HeredocHint            *bool               `json:"heredoc_hint,omitempty"`
+	RedactOutput           *bool               `json:"redact_output,omitempty"`
+	AllowExternalPaths     *bool               `json:"allow_external_paths,omitempty"`
+	AllowAgentAddWorkspace *bool               `json:"allow_agent_add_workspace,omitempty"`
+	AllowLegacyURLKey      *bool               `json:"allow_legacy_url_key,omitempty"`
+	RequirePairingWindow   *bool               `json:"require_pairing_window,omitempty"`
+	PromptPresets          map[string]bool     `json:"prompt_presets,omitempty"`
+	CustomPrompt           string              `json:"custom_prompt,omitempty"`
+	Network                *networkConfig      `json:"network,omitempty"`
+	Media                  *mediaConfig        `json:"media,omitempty"`
+	Integrations           *integrationsConfig `json:"integrations,omitempty"`
 }
 
 // loadSettings reads the persisted switches, falling back to the given seed when
@@ -249,6 +276,10 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 	if doc.Media != nil {
 		rs.media = normalizeMediaConfig(*doc.Media)
 	}
+	if doc.Integrations != nil {
+		rs.integrations = normalizeIntegrationsConfig(*doc.Integrations)
+		rs.hasIntegrations = true
+	}
 	return rs, nil
 }
 
@@ -273,6 +304,8 @@ func (rs *runtimeSettings) save() error {
 	custom := rs.customPrompt
 	netCfg := rs.network
 	mediaCfg := rs.media
+	intCfg := rs.integrations
+	hasInt := rs.hasIntegrations
 	rs.mu.RUnlock()
 
 	doc := settingsDocument{
@@ -287,6 +320,9 @@ func (rs *runtimeSettings) save() error {
 		CustomPrompt:           custom,
 		Network:                &netCfg,
 		Media:                  &mediaCfg,
+	}
+	if hasInt {
+		doc.Integrations = &intCfg
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -591,6 +627,61 @@ func (rs *runtimeSettings) setMedia(c mediaConfig) error {
 	if err := rs.save(); err != nil {
 		rs.mu.Lock()
 		rs.media = prev
+		rs.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// seedIntegrations applies CLI flag defaults when settings.json does not yet
+// contain an explicit integrations block. Once the user saves integrations via
+// /ui, the persisted values take precedence across restarts (including empty
+// strings that intentionally disable an integration).
+func (rs *runtimeSettings) seedIntegrations(everythingURL, magpieURL string) {
+	if rs == nil {
+		return
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.hasIntegrations {
+		return
+	}
+	rs.integrations = normalizeIntegrationsConfig(integrationsConfig{
+		EverythingURL: everythingURL,
+		MagpieURL:     magpieURL,
+	})
+}
+
+func (rs *runtimeSettings) getIntegrations() integrationsConfig {
+	if rs == nil {
+		return defaultIntegrationsConfig()
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return rs.integrations
+}
+
+func (rs *runtimeSettings) setIntegrations(c integrationsConfig) error {
+	if rs == nil {
+		return nil
+	}
+	c = normalizeIntegrationsConfig(c)
+	if err := validateOptionalHTTPURL(c.EverythingURL, "everything_url"); err != nil {
+		return err
+	}
+	if err := validateOptionalHTTPURL(c.MagpieURL, "magpie_url"); err != nil {
+		return err
+	}
+	rs.mu.Lock()
+	prev := rs.integrations
+	prevHas := rs.hasIntegrations
+	rs.integrations = c
+	rs.hasIntegrations = true
+	rs.mu.Unlock()
+	if err := rs.save(); err != nil {
+		rs.mu.Lock()
+		rs.integrations = prev
+		rs.hasIntegrations = prevHas
 		rs.mu.Unlock()
 		return err
 	}
