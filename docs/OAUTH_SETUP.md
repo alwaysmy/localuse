@@ -95,7 +95,24 @@ Local clients can connect directly to `http://127.0.0.1:8787/mcp` (or `http://<l
   the `redirect_uri` the client wanted, which tells you which half did not match.
   If there is no `oauth_register` event at all around the same time, the client
   never attempted registration.
-- **Pairing code locked out**: After 6 consecutive wrong pairing codes, authorization is temporarily locked for 5 minutes. Click **重新生成配对码** in `/ui` to generate a fresh code and clear the lockout immediately.
+- **403 `access_denied` (`pairing_closed`) on `/oauth/register` or `/oauth/authorize`**:
+  Public OAuth pairing is locked by default (`require_pairing_window: true`) so
+  unsolicited internet traffic cannot probe DCR or authorization endpoints.
+  Open a temporary 5-minute pairing window from the Windows tray (**Open OAuth
+  pairing (5m)**) or `/ui` (**开放公网配对（5 分钟）**); issuing a remote
+  authorization code automatically re-locks the window. Existing authorized
+  clients continue refreshing tokens (`/oauth/token`) and calling `/mcp`
+  normally while locked. If you prefer public pairing to remain always open,
+  turn off **公网配对默认锁定** in `/ui`. Note that if you put a reverse proxy
+  on the same machine, configure it to forward `Host` or `X-Forwarded-For` so
+  remote traffic is not misidentified as loopback.
+- **Concurrent token refresh (`token_refresh_grace`)**:
+  Rotated refresh tokens have a 20-second in-memory idempotency grace window
+  for the same `client_id` and `resource` to absorb concurrent multi-tab
+  refreshes and network retries. Once a newer refresh token is used in a
+  subsequent rotation, earlier grace entries for that grant are invalidated and
+  replaying older tokens triggers full grant revocation (OAuth 2.1 §4.3.1).
+- **Pairing code locked out**: After 6 consecutive wrong pairing codes, authorization is temporarily locked for 5 minutes. Click **重新生成配对码** or **开放公网配对（5 分钟）** in `/ui` to generate a fresh code and clear the lockout immediately.
 - **`invalid_target` / `resource mismatch`**: Ensure the client is configured with `https://<host>/mcp` (matching the public URL shown in `/ui`), not `/mcp/<key>` or a different host.
 - **Client stuck on old URL key**: Existing `/mcp/<key>` integrations keep working unchanged; you can migrate to `/mcp` at your own pace and later rotate the legacy key in `/ui` if you want to retire it.
 
@@ -112,13 +129,15 @@ trace at all. Events are `oauth_register`, `oauth_authorize`, `oauth_token` and
 | `invalid_redirect_uri` | Registration rejected; `detail` holds the offending URI |
 | `invalid_client_metadata` | Registration rejected due to malformed body or unsupported metadata |
 | `too_many_clients` | Registration rejected because the registered-client cap is full of active grants |
+| `pairing_closed` | Public `/oauth/register` or `/oauth/authorize` rejected because the public pairing window is locked |
 | `unregistered_client` | Authorization requested or submitted with an unknown/expired `client_id` or `redirect_uri`; `detail` holds the `redirect_uri` |
 | `unsupported_response_type`, `pkce_required`, `invalid_code_challenge` | Authorization request rejected due to invalid OAuth/PKCE parameters |
 | `invalid_target` | Authorization or token refresh rejected because `resource` does not match this server |
 | `csrf_expired` | Consent POST rejected because the pending CSRF token is missing or expired |
 | `consent_shown` / `code_issued` | Consent page served / authorization code issued |
 | `pairing_rejected` / `pairing_locked` | Wrong pairing code / lockout after 6 failures |
-| `token_issued` / `token_refreshed` | Code exchanged / refresh token rotated |
+| `token_issued` / `token_refreshed` / `token_refresh_grace` | Code exchanged / refresh token rotated / concurrent refresh served idempotently within the 20s in-memory grace window |
+| `mixed_client_auth`, `invalid_client_auth` | Client authentication rejected (mixed Basic+form credentials, wrong `client_secret`, or mismatched `token_endpoint_auth_method`) |
 | `code_replay`, `refresh_replay` | Reuse detected; the grant was revoked |
 | `missing_parameters`, `missing_refresh_token`, `unsupported_grant_type` | Token request rejected due to missing parameters or unsupported `grant_type` |
 | `invalid_code_verifier`, `pkce_failed`, `invalid_or_expired_code`, `client_or_redirect_mismatch`, `resource_mismatch`, `too_many_grants` | Authorization code token exchange rejected |

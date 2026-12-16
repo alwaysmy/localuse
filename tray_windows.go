@@ -74,12 +74,13 @@ const (
 	tpmLeftAlign   = 0x0000
 	tpmBottomAlign = 0x0020
 
-	menuOpenConsole  = 1
-	menuCopyURL      = 2
-	menuRotateKey    = 3
-	menuToggleTunnel = 4
-	menuStopJobs     = 5
-	menuQuit         = 6
+	menuOpenConsole   = 1
+	menuCopyURL       = 2
+	menuRotateKey     = 3
+	menuToggleTunnel  = 4
+	menuStopJobs      = 5
+	menuQuit          = 6
+	menuTogglePairing = 7
 )
 
 type wndClassEx struct {
@@ -352,6 +353,8 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			confirmRotateKey(hwnd)
 		case menuToggleTunnel:
 			go toggleTunnel()
+		case menuTogglePairing:
+			go togglePairingWindow()
 		case menuStopJobs:
 			trayMutex.Lock()
 			app := trayAppRef
@@ -405,6 +408,15 @@ func showTrayMenu(hwnd uintptr) {
 		}
 	}
 	appendMenu(menu, mfString, menuToggleTunnel, label)
+	pairingLabel := "Open OAuth pairing (5m)"
+	if app != nil && app.srv != nil {
+		if app.srv.settings != nil && !app.srv.settings.requirePairingWindowEnabled() {
+			pairingLabel = "OAuth pairing: always open"
+		} else if open, _ := app.srv.pairingWindowStatus(); open {
+			pairingLabel = "OAuth pairing: OPEN  (lock now)"
+		}
+	}
+	appendMenu(menu, mfString, menuTogglePairing, pairingLabel)
 	appendMenu(menu, mfString, menuStopJobs, "Stop all running jobs")
 	appendMenu(menu, mfSeparator, 0, "")
 	appendMenu(menu, mfString, menuQuit, "Quit")
@@ -583,4 +595,28 @@ func toggleTunnel() {
 		app.nidMu.Unlock()
 	}
 	app.refreshTip()
+}
+
+func togglePairingWindow() {
+	trayMutex.Lock()
+	app := trayAppRef
+	trayMutex.Unlock()
+	if app == nil || app.srv == nil {
+		return
+	}
+	if app.srv.settings != nil && !app.srv.settings.requirePairingWindowEnabled() {
+		app.notify("OAuth pairing: always open", "Public pairing lock is disabled in /ui; re-enable it there to lock.")
+		return
+	}
+	if open, _ := app.srv.pairingWindowStatus(); open {
+		app.srv.closePairingWindow()
+		app.notify("OAuth pairing locked", "Public /oauth/register and /oauth/authorize are now locked.")
+		return
+	}
+	code, _, err := app.srv.openPairingWindow(oauthPairingWindowTTL)
+	if err != nil {
+		app.notifyError("Could not open OAuth pairing", err.Error())
+		return
+	}
+	app.notify("OAuth pairing open (5m)", fmt.Sprintf("Pairing code: %s", code))
 }

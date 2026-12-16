@@ -76,7 +76,7 @@ func resolveShell(name string, interactive bool) (*shellSpec, error) {
 	}
 }
 
-var sensitiveEnv = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|passwd|credential)`)
+var sensitiveEnv = regexp.MustCompile(`(?i)(api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key|secret|token|password|passwd|credential)`)
 
 var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
 

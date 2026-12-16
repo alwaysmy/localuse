@@ -39,6 +39,7 @@ func newOAuthTestServer(t *testing.T) *server {
 func oauthRequest(t *testing.T, s *server, method, target string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, target, bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Host = "127.0.0.1:8787"
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -237,7 +238,7 @@ func TestOAuthDiscoveryMetadata(t *testing.T) {
 	if strings.Join(as.CodeChallengeMethods, ",") != "S256" {
 		t.Fatalf("code_challenge_methods_supported=%v", as.CodeChallengeMethods)
 	}
-	if strings.Join(as.TokenEndpointAuthMethods, ",") != "none" {
+	if strings.Join(as.TokenEndpointAuthMethods, ",") != "none,client_secret_post,client_secret_basic" {
 		t.Fatalf("token_endpoint_auth_methods_supported=%v", as.TokenEndpointAuthMethods)
 	}
 }
@@ -1427,6 +1428,7 @@ func TestOAuthLoopbackCoexistsWithPublicTunnel(t *testing.T) {
 
 	// Direct loopback request (no proxy headers) preserves loopback origin.
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/.well-known/oauth-protected-resource", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Host = "127.0.0.1:8787"
 	rec := httptest.NewRecorder()
 	s.routes().ServeHTTP(rec, req)
@@ -1461,7 +1463,7 @@ func TestOAuthDCREvictionAndMetadataValidation(t *testing.T) {
 
 	// Reject unsupported auth method / grant type / response type.
 	badCases := []map[string]any{
-		{"redirect_uris": []string{"https://a.example/cb"}, "token_endpoint_auth_method": "client_secret_basic"},
+		{"redirect_uris": []string{"https://a.example/cb"}, "token_endpoint_auth_method": "private_key_jwt"},
 		{"redirect_uris": []string{"https://a.example/cb"}, "grant_types": []string{"client_credentials"}},
 		{"redirect_uris": []string{"https://a.example/cb"}, "response_types": []string{"token"}},
 	}
@@ -1638,6 +1640,12 @@ func TestOAuthRevokedRefreshBoundedFIFO(t *testing.T) {
 	if !newestPresent {
 		t.Fatal("expected most recently rotated refresh token to remain tracked for replay detection")
 	}
+
+	// Expire the in-memory short refresh grace window so we test post-grace
+	// replay detection on the most recently rotated token.
+	st.mu.Lock()
+	clear(st.refreshGrace)
+	st.mu.Unlock()
 
 	// Replaying the most recently rotated token still revokes the entire grant family.
 	replayRec := oauthRequest(t, s, http.MethodPost, "/oauth/token",

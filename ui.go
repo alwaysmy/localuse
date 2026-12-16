@@ -42,6 +42,7 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/endpoint", u.handleEndpoint)
 	mux.HandleFunc("/ui/api/key/rotate", u.handleRotateKey)
 	mux.HandleFunc("/ui/api/oauth/pairing", u.handleOAuthPairing)
+	mux.HandleFunc("/ui/api/oauth/pairing-window", u.handleOAuthPairingWindow)
 	mux.HandleFunc("/ui/api/oauth/grants", u.handleOAuthGrants)
 	mux.HandleFunc("/ui/api/oauth/clients", u.handleOAuthClients)
 	mux.HandleFunc("/ui/api/oauth/revoke", u.handleOAuthRevoke)
@@ -89,7 +90,14 @@ type uiState struct {
 	EffectiveBlobURL   string           `json:"effective_blob_url"`
 	CardTools          []string         `json:"card_tools"`
 	OAuthEndpoint      string           `json:"oauth_endpoint"`
+	PairingWindow      *uiPairingWindow `json:"pairing_window,omitempty"`
 	AutostartSupported bool             `json:"autostart_supported"`
+}
+
+type uiPairingWindow struct {
+	Open         bool   `json:"open"`
+	RemainingSec int    `json:"remaining_sec"`
+	Until        string `json:"until,omitempty"`
 }
 
 type uiTool struct {
@@ -117,6 +125,16 @@ func (u *localUI) state() uiState {
 			autostartOn = on
 		}
 	}
+	pwOpen, pwUntil := s.pairingWindowStatus()
+	pwRemain := 0
+	pwUntilStr := ""
+	if pwOpen {
+		pwRemain = int(time.Until(pwUntil).Seconds())
+		if pwRemain < 0 {
+			pwRemain = 0
+		}
+		pwUntilStr = pwUntil.Format(time.RFC3339)
+	}
 	st := uiState{
 		Name:       serverName,
 		Version:    serverVersion,
@@ -130,6 +148,7 @@ func (u *localUI) state() uiState {
 			"allow_external_paths":      s.settings != nil && s.settings.allowExternalPathsEnabled(),
 			"allow_agent_add_workspace": s.settings == nil || s.settings.allowAgentAddWorkspaceEnabled(),
 			"allow_legacy_url_key":      s.settings == nil || s.settings.allowLegacyURLKeyEnabled(),
+			"require_pairing_window":    s.settings == nil || s.settings.requirePairingWindowEnabled(),
 			"autostart":                 autostartOn,
 		},
 		PromptPresets:      s.settings.presetsList(),
@@ -140,6 +159,7 @@ func (u *localUI) state() uiState {
 		EffectiveBlobURL:   s.blobBaseURL(),
 		CardTools:          s.settings.cardTools(),
 		OAuthEndpoint:      s.oauthBaseURL(nil) + "/mcp",
+		PairingWindow:      &uiPairingWindow{Open: pwOpen, RemainingSec: pwRemain, Until: pwUntilStr},
 		AutostartSupported: autostartSupported(),
 		Shell:              s.shell,
 		KeyMasked:          maskKey(s.currentKey()),
@@ -387,6 +407,7 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		AllowExternalPaths     *bool            `json:"allow_external_paths"`
 		AllowAgentAddWorkspace *bool            `json:"allow_agent_add_workspace"`
 		AllowLegacyURLKey      *bool            `json:"allow_legacy_url_key"`
+		RequirePairingWindow   *bool            `json:"require_pairing_window"`
 		Autostart              *bool            `json:"autostart"`
 		PromptPresets          *map[string]bool `json:"prompt_presets"`
 		CustomPrompt           *string          `json:"custom_prompt"`
@@ -443,6 +464,15 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err := u.server.settings.setAllowLegacyURLKey(*req.AllowLegacyURLKey); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
+		}
+	}
+	if req.RequirePairingWindow != nil {
+		if err := u.server.settings.setRequirePairingWindow(*req.RequirePairingWindow); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if *req.RequirePairingWindow {
+			u.server.closePairingWindow()
 		}
 	}
 	if req.Autostart != nil {

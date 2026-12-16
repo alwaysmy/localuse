@@ -145,6 +145,11 @@ type runtimeSettings struct {
 	// allowLegacyURLKey permits legacy /mcp/<key> URL-key authentication
 	// alongside OAuth 2.1 Bearer auth on /mcp. On by default for compatibility.
 	allowLegacyURLKey atomic.Bool
+
+	// requirePairingWindow locks public access to /oauth/register and
+	// /oauth/authorize unless an operator explicitly opens a temporary pairing
+	// window from /ui or the tray. Loopback requests remain unrestricted.
+	requirePairingWindow atomic.Bool
 }
 
 // cardWildcard turns every destructive tool's card on.
@@ -164,6 +169,7 @@ func newRuntimeSettings(file string) *runtimeSettings {
 	}
 	rs.allowAgentAddWorkspace.Store(true)
 	rs.allowLegacyURLKey.Store(true)
+	rs.requirePairingWindow.Store(true)
 	return rs
 }
 
@@ -174,6 +180,7 @@ type settingsDocument struct {
 	AllowExternalPaths     *bool           `json:"allow_external_paths,omitempty"`
 	AllowAgentAddWorkspace *bool           `json:"allow_agent_add_workspace,omitempty"`
 	AllowLegacyURLKey      *bool           `json:"allow_legacy_url_key,omitempty"`
+	RequirePairingWindow   *bool           `json:"require_pairing_window,omitempty"`
 	PromptPresets          map[string]bool `json:"prompt_presets,omitempty"`
 	CustomPrompt           string          `json:"custom_prompt,omitempty"`
 	Network                *networkConfig  `json:"network,omitempty"`
@@ -233,6 +240,9 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 	if doc.AllowLegacyURLKey != nil {
 		rs.allowLegacyURLKey.Store(*doc.AllowLegacyURLKey)
 	}
+	if doc.RequirePairingWindow != nil {
+		rs.requirePairingWindow.Store(*doc.RequirePairingWindow)
+	}
 	if doc.Network != nil {
 		rs.network = normalizeNetworkConfig(*doc.Network)
 	}
@@ -272,6 +282,7 @@ func (rs *runtimeSettings) save() error {
 		AllowExternalPaths:     boolPtr(rs.allowExternalPaths.Load()),
 		AllowAgentAddWorkspace: boolPtr(rs.allowAgentAddWorkspace.Load()),
 		AllowLegacyURLKey:      boolPtr(rs.allowLegacyURLKey.Load()),
+		RequirePairingWindow:   boolPtr(rs.requirePairingWindow.Load()),
 		PromptPresets:          presetsCopy,
 		CustomPrompt:           custom,
 		Network:                &netCfg,
@@ -343,6 +354,25 @@ func (rs *runtimeSettings) setAllowLegacyURLKey(on bool) error {
 	prev := rs.allowLegacyURLKey.Swap(on)
 	if err := rs.save(); err != nil {
 		rs.allowLegacyURLKey.Store(prev)
+		return err
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) requirePairingWindowEnabled() bool {
+	if rs == nil {
+		return true
+	}
+	return rs.requirePairingWindow.Load()
+}
+
+func (rs *runtimeSettings) setRequirePairingWindow(on bool) error {
+	if rs == nil {
+		return nil
+	}
+	prev := rs.requirePairingWindow.Swap(on)
+	if err := rs.save(); err != nil {
+		rs.requirePairingWindow.Store(prev)
 		return err
 	}
 	return nil

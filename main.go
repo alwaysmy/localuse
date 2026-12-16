@@ -499,6 +499,22 @@ func listenPort(addr string) int {
 }
 
 func isLoopbackRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	// Verify the TCP peer itself is loopback (fail-closed if RemoteAddr is empty)
+	// so a remote client cannot bypass loopback-only gates by spoofing Host.
+	if r.RemoteAddr == "" {
+		return false
+	}
+	remoteHost := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(remoteHost); err == nil {
+		remoteHost = h
+	}
+	ip := net.ParseIP(strings.Trim(remoteHost, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
 	for _, h := range []string{
 		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
 		"CF-Connecting-IP", "X-Real-IP", "True-Client-IP", "Forwarded", "Via",

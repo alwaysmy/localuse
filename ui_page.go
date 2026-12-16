@@ -453,8 +453,27 @@ const uiPageHTML = `<!doctype html>
         </section>
 
         <section class="card">
-          <div class="card-h"><h2>OAuth 接入（MCP Authorization）</h2><span class="muted">.runtime/oauth.json</span></div>
+          <div class="card-h"><h2>OAuth 接入（MCP Authorization）</h2><span class="toast" id="oauth-pairing-msg"></span><span class="muted">.runtime/oauth.json</span></div>
           <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
+            <div class="row" style="justify-content:space-between;align-items:center;padding:10px 12px;border-radius:8px;background:var(--well);border:1px solid var(--line)">
+              <div style="display:flex;flex-direction:column;gap:6px">
+                <label class="switch">
+                  <input type="checkbox" id="opt-require-pairing-window">
+                  <span class="track"></span>
+                  <span class="switch-text">
+                    <span class="switch-title">公网配对锁（平时锁死 /oauth/register 与 /oauth/authorize）</span>
+                    <span class="switch-desc">开启后，公网访问配对入口默认返回 403，仅在点击「开放公网配对」后的 5 分钟内放行（本机回环与已授权客户端刷新/调用不受影响）。</span>
+                  </span>
+                </label>
+                <div class="row" style="gap:8px">
+                  <span class="badge badge-off" id="oauth-window-badge">公网配对：已锁定</span>
+                </div>
+              </div>
+              <div class="row">
+                <button class="btn btn-primary btn-sm" id="btn-oauth-window-open">开放公网配对（5 分钟）</button>
+                <button class="btn btn-sm" id="btn-oauth-window-close" style="display:none">立即锁定</button>
+              </div>
+            </div>
             <div class="row" style="justify-content:space-between;align-items:flex-start">
               <div>
                 <div class="muted" style="margin-bottom:6px">当前 6 位配对码（有效期约 5 分钟，提交后即失效）</div>
@@ -841,6 +860,30 @@ function render(s) {
     }
     if ($('opt-autostart')) {
       $('opt-autostart').checked = !!s.settings.autostart;
+    }
+    var reqWin = s.settings.require_pairing_window !== false;
+    if ($('opt-require-pairing-window')) {
+      $('opt-require-pairing-window').checked = reqWin;
+    }
+    var wb = $('oauth-window-badge');
+    var pw = s.pairing_window || {};
+    if (wb) {
+      if (!reqWin) {
+        wb.textContent = '公网配对：常开（未启用配对锁）';
+        wb.className = 'badge badge-on';
+      } else if (pw.open) {
+        wb.textContent = '公网配对：已开放 · 剩余 ' + fmtRemain(pw.remaining_sec || 0);
+        wb.className = 'badge badge-on';
+      } else {
+        wb.textContent = '公网配对：已锁定';
+        wb.className = 'badge badge-off';
+      }
+    }
+    if ($('btn-oauth-window-open')) {
+      $('btn-oauth-window-open').style.display = reqWin ? '' : 'none';
+    }
+    if ($('btn-oauth-window-close')) {
+      $('btn-oauth-window-close').style.display = (reqWin && pw.open) ? '' : 'none';
     }
   }
   if ($('card-autostart')) {
@@ -1474,6 +1517,42 @@ if ($('btn-copy-legacy-endpoint')) { $('btn-copy-legacy-endpoint').onclick = cop
 $('btn-rotate').onclick = rotateKey;
 $('btn-oauth-regenerate').onclick = regenerateOAuthPairing;
 $('btn-oauth-copy-endpoint').onclick = copyOAuthEndpoint;
+if ($('opt-require-pairing-window')) {
+  $('opt-require-pairing-window').onchange = function () {
+    postSettings({ require_pairing_window: $('opt-require-pairing-window').checked }, 'oauth-pairing-msg', '已更新并立即生效');
+  };
+}
+if ($('btn-oauth-window-open')) {
+  $('btn-oauth-window-open').onclick = function () {
+    fetch('/ui/api/oauth/pairing-window', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ open: true, minutes: 5 }) })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.ok) {
+          toast('oauth-pairing-msg', '已开放公网配对 5 分钟', true);
+          if (res.state) { render(res.state); }
+          loadOAuthPairing();
+        } else {
+          toast('oauth-pairing-msg', res.error || '操作失败', false);
+        }
+      })
+      .catch(function () { toast('oauth-pairing-msg', '请求失败', false); });
+  };
+}
+if ($('btn-oauth-window-close')) {
+  $('btn-oauth-window-close').onclick = function () {
+    fetch('/ui/api/oauth/pairing-window', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ open: false }) })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.ok) {
+          toast('oauth-pairing-msg', '已锁定公网配对', true);
+          if (res.state) { render(res.state); }
+        } else {
+          toast('oauth-pairing-msg', res.error || '操作失败', false);
+        }
+      })
+      .catch(function () { toast('oauth-pairing-msg', '请求失败', false); });
+  };
+}
 if ($('opt-allow-legacy-key')) {
   $('opt-allow-legacy-key').onchange = function () {
     postSettings({ allow_legacy_url_key: $('opt-allow-legacy-key').checked }, 'legacy-key-msg', '已更新并立即生效');

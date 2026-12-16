@@ -38,7 +38,9 @@ const (
 	oauthCodeTTL                   = 120 * time.Second
 	oauthAccessTTL                 = 60 * time.Minute
 	oauthRefreshTTL                = 30 * 24 * time.Hour
+	oauthRefreshGraceTTL           = 20 * time.Second
 	oauthPairingCodeTTL            = 5 * time.Minute
+	oauthPairingWindowTTL          = 5 * time.Minute
 	oauthPairingMaxFail            = 6
 	oauthPairingLockout            = 5 * time.Minute
 	oauthMaxClients                = 256
@@ -48,15 +50,39 @@ const (
 	oauthMaxRevokedCodes           = 4096
 	oauthMaxRevokedRefresh         = 4096
 	oauthMaxRevokedRefreshPerGrant = 128
+	oauthMaxRefreshGrace           = 512
 	oauthClientIDPrefix            = "mcp_"
 	oauthCSRFMaxAge                = 10 * time.Minute
 )
 
 type oauthClient struct {
-	ClientID    string   `json:"client_id"`
-	ClientName  string   `json:"client_name,omitempty"`
-	RedirectURI []string `json:"redirect_uris"`
-	CreatedAt   int64    `json:"created_at"`
+	ClientID                string   `json:"client_id"`
+	ClientName              string   `json:"client_name,omitempty"`
+	RedirectURI             []string `json:"redirect_uris"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+	ClientSecretSHA256      string   `json:"client_secret_sha256,omitempty"`
+	CreatedAt               int64    `json:"created_at"`
+}
+
+func (c *oauthClient) authMethod() string {
+	if c == nil || c.TokenEndpointAuthMethod == "" {
+		return "none"
+	}
+	return c.TokenEndpointAuthMethod
+}
+
+// oauthRefreshGrace caches the newly minted tokens for a short idempotency
+// window (20s) in memory only — never written to disk — so concurrent refresh
+// requests or transient network retries from multi-tab cloud clients do not
+// falsely trip OAuth 2.1 §4.3.1 replay revocation.
+type oauthRefreshGrace struct {
+	GrantID      string
+	ClientID     string
+	Resource     string
+	AccessToken  string
+	RefreshToken string
+	AccessExpAt  int64
+	GraceUntil   int64
 }
 
 type oauthPending struct {
@@ -130,7 +156,11 @@ type oauthStore struct {
 	// per-grant and global oldest-first (FIFO) caps.
 	revokedRefresh    map[string]oauthRevokedRefresh
 	revokedRefreshSeq int64
-	lastPrunedAt      int64
+	// refreshGrace is in-memory only (never persisted to disk): maps the SHA-256
+	// hash of a just-rotated refresh token to its replacement pair for
+	// oauthRefreshGraceTTL seconds.
+	refreshGrace map[string]*oauthRefreshGrace
+	lastPrunedAt int64
 }
 
 func newOAuthStore(path string) *oauthStore {
@@ -143,6 +173,7 @@ func newOAuthStore(path string) *oauthStore {
 		grantsByAccess: map[string]*oauthGrant{},
 		revokedCodes:   map[string]int64{},
 		revokedRefresh: map[string]oauthRevokedRefresh{},
+		refreshGrace:   map[string]*oauthRefreshGrace{},
 	}
 	st.load()
 	return st
@@ -168,6 +199,11 @@ func (st *oauthStore) deleteGrantLocked(id string) {
 	for rh, rec := range st.revokedRefresh {
 		if rec.GrantID == id {
 			delete(st.revokedRefresh, rh)
+		}
+	}
+	for rh, gr := range st.refreshGrace {
+		if gr.GrantID == id {
+			delete(st.refreshGrace, rh)
 		}
 	}
 }
@@ -364,6 +400,7 @@ func (st *oauthStore) pruneLocked() {
 		}
 	}
 	st.pruneRevokedRefreshLocked(now)
+	st.pruneRefreshGraceLocked(now)
 }
 
 func (st *oauthStore) recordRevokedRefreshLocked(hash, grantID string, now int64) {
@@ -425,6 +462,41 @@ func (st *oauthStore) pruneRevokedRefreshLocked(now int64) {
 		excess := len(all) - oauthMaxRevokedRefresh
 		for i := 0; i < excess; i++ {
 			delete(st.revokedRefresh, all[i].h)
+		}
+	}
+	st.pruneRefreshGraceLocked(now)
+}
+
+func (st *oauthStore) pruneRefreshGraceLocked(now int64) {
+	if len(st.refreshGrace) == 0 {
+		return
+	}
+	for h, gr := range st.refreshGrace {
+		if gr.GraceUntil <= now {
+			delete(st.refreshGrace, h)
+			continue
+		}
+		if _, ok := st.grants[gr.GrantID]; !ok {
+			delete(st.refreshGrace, h)
+		}
+	}
+	if len(st.refreshGrace) > oauthMaxRefreshGrace {
+		type ge struct {
+			h     string
+			until int64
+		}
+		all := make([]ge, 0, len(st.refreshGrace))
+		for h, gr := range st.refreshGrace {
+			all = append(all, ge{h: h, until: gr.GraceUntil})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].until != all[j].until {
+				return all[i].until < all[j].until
+			}
+			return all[i].h < all[j].h
+		})
+		for i := 0; i < len(all)-oauthMaxRefreshGrace; i++ {
+			delete(st.refreshGrace, all[i].h)
 		}
 	}
 }
@@ -588,7 +660,7 @@ func (s *server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.R
 		"response_types_supported":                       []string{"code"},
 		"grant_types_supported":                          []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":               []string{"S256"},
-		"token_endpoint_auth_methods_supported":          []string{"none"},
+		"token_endpoint_auth_methods_supported":          []string{"none", "client_secret_post", "client_secret_basic"},
 		"authorization_response_iss_parameter_supported": true,
 		"scopes_supported":                               []string{},
 	}
@@ -604,6 +676,11 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.oauthStoreRef() == nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "oauth store unavailable")
+		return
+	}
+	if !s.pairingWindowOpen(r) {
+		s.oauthAudit("oauth_register", "", "", "pairing_closed", false)
+		writeOAuthError(w, http.StatusForbidden, "access_denied", "public OAuth pairing is locked; open a pairing window from the local tray or /ui")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -626,9 +703,15 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 		return
 	}
-	if req.TokenEndpointAuthMethod != "" && req.TokenEndpointAuthMethod != "none" {
+	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
+	if authMethod == "" {
+		authMethod = "none"
+	}
+	switch authMethod {
+	case "none", "client_secret_post", "client_secret_basic":
+	default:
 		s.oauthAudit("oauth_register", "", req.TokenEndpointAuthMethod, "invalid_client_metadata", false)
-		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only token_endpoint_auth_method=none is supported")
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "token_endpoint_auth_method must be none, client_secret_post, or client_secret_basic")
 		return
 	}
 	for _, gt := range req.GrantTypes {
@@ -650,15 +733,28 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
 		return
 	}
+	clientSecret := ""
+	clientSecretHash := ""
+	if authMethod == "client_secret_post" || authMethod == "client_secret_basic" {
+		sec, serr := randomOpaqueToken()
+		if serr != nil {
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
+			return
+		}
+		clientSecret = sec
+		clientSecretHash = hashToken(sec)
+	}
 	name := strings.TrimSpace(req.ClientName)
 	if runes := []rune(name); len(runes) > 128 {
 		name = string(runes[:128])
 	}
 	client := &oauthClient{
-		ClientID:    oauthClientIDPrefix + raw[:24],
-		ClientName:  name,
-		RedirectURI: append([]string(nil), req.RedirectURIs...),
-		CreatedAt:   time.Now().Unix(),
+		ClientID:                oauthClientIDPrefix + raw[:24],
+		ClientName:              name,
+		RedirectURI:             append([]string(nil), req.RedirectURIs...),
+		TokenEndpointAuthMethod: authMethod,
+		ClientSecretSHA256:      clientSecretHash,
+		CreatedAt:               time.Now().Unix(),
 	}
 
 	st := s.oauthStoreRef()
@@ -691,15 +787,20 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	s.oauthAudit("oauth_register", client.ClientID,
 		client.ClientName+" -> "+strings.Join(client.RedirectURI, " "), "registered", true)
 
-	writeOAuthJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"client_id":                  client.ClientID,
 		"client_id_issued_at":        client.CreatedAt,
 		"client_name":                client.ClientName,
 		"redirect_uris":              client.RedirectURI,
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
-		"token_endpoint_auth_method": "none",
-	})
+		"token_endpoint_auth_method": authMethod,
+	}
+	if clientSecret != "" {
+		resp["client_secret"] = clientSecret
+		resp["client_secret_expires_at"] = 0
+	}
+	writeOAuthJSON(w, http.StatusCreated, resp)
 }
 
 func (s *server) oauthClientValidLocked(clientID, redirectURI string) (*oauthClient, bool) {
@@ -744,6 +845,72 @@ type oauthPairing struct {
 	expiresAt   time.Time
 	failed      int
 	lockedUntil time.Time
+	windowUntil time.Time
+}
+
+// openPairingWindow opens the public /oauth/register and /oauth/authorize gate
+// for dur (defaulting to oauthPairingWindowTTL), minting a fresh pairing code
+// and clearing any lockout so the operator can pair immediately.
+func (s *server) openPairingWindow(dur time.Duration) (code string, windowUntil time.Time, err error) {
+	if dur <= 0 {
+		dur = oauthPairingWindowTTL
+	}
+	if dur > 30*time.Minute {
+		dur = 30 * time.Minute
+	}
+	p := s.pairingState()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if p.code == "" || now.After(p.expiresAt) || now.Before(p.lockedUntil) {
+		c, cerr := newPairingCode()
+		if cerr != nil {
+			return "", time.Time{}, cerr
+		}
+		p.code = c
+		p.failed = 0
+		p.lockedUntil = time.Time{}
+	}
+	p.windowUntil = now.Add(dur)
+	if p.expiresAt.Before(p.windowUntil) {
+		p.expiresAt = p.windowUntil
+	}
+	return p.code, p.windowUntil, nil
+}
+
+// closePairingWindow immediately re-locks public OAuth pairing.
+func (s *server) closePairingWindow() {
+	p := s.pairingState()
+	p.mu.Lock()
+	p.windowUntil = time.Time{}
+	p.mu.Unlock()
+}
+
+// pairingWindowStatus reports whether the temporary public pairing window is
+// currently open and when it expires.
+func (s *server) pairingWindowStatus() (bool, time.Time) {
+	p := s.pairingState()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Now().Before(p.windowUntil) {
+		return true, p.windowUntil
+	}
+	return false, time.Time{}
+}
+
+// pairingWindowOpen reports whether r is permitted to reach /oauth/register or
+// /oauth/authorize. Direct loopback requests are always permitted; remote
+// requests require either the operator gate to be disabled in settings or an
+// active temporary pairing window.
+func (s *server) pairingWindowOpen(r *http.Request) bool {
+	if r != nil && isLoopbackRequest(r) {
+		return true
+	}
+	if s.settings != nil && !s.settings.requirePairingWindowEnabled() {
+		return true
+	}
+	open, _ := s.pairingWindowStatus()
+	return open
 }
 
 func newPairingCode() (string, error) {
@@ -901,6 +1068,11 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "oauth store unavailable", http.StatusInternalServerError)
 		return
 	}
+	if !s.pairingWindowOpen(r) {
+		s.oauthAudit("oauth_authorize", r.URL.Query().Get("client_id"), "", "pairing_closed", false)
+		writeOAuthError(w, http.StatusForbidden, "access_denied", "public OAuth pairing is locked; open a pairing window from the local tray or /ui")
+		return
+	}
 	q := r.URL.Query()
 	if q.Get("response_type") != "code" {
 		s.oauthAudit("oauth_authorize", q.Get("client_id"), "", "unsupported_response_type", false)
@@ -1007,6 +1179,11 @@ func (s *server) resourceMatches(r *http.Request, resource string) bool {
 func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	if s.oauthStoreRef() == nil {
 		http.Error(w, "oauth store unavailable", http.StatusInternalServerError)
+		return
+	}
+	if !s.pairingWindowOpen(r) {
+		s.oauthAudit("oauth_authorize", "", "", "pairing_closed", false)
+		writeOAuthError(w, http.StatusForbidden, "access_denied", "public OAuth pairing is locked; open a pairing window from the local tray or /ui")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
@@ -1119,9 +1296,121 @@ func (s *server) handleOAuthAuthorizePOST(w http.ResponseWriter, r *http.Request
 		q.Set("state", pendingState)
 	}
 	loc.RawQuery = q.Encode()
+	// Close the temporary public pairing window once an authorization code has
+	// been issued (one pairing window per approval; loopback remains unaffected).
+	if !isLoopbackRequest(r) {
+		s.closePairingWindow()
+	}
 	s.oauthAudit("oauth_authorize", pendingClientID, pendingRedirectURI, "code_issued", true)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, loc.String(), http.StatusFound)
+}
+
+// ---- Client authentication helpers (none / client_secret_post / basic) -----
+
+type oauthClientAuth struct {
+	method       string // "none", "client_secret_post", "client_secret_basic"
+	clientID     string
+	clientSecret string
+	badBasic     bool
+	mixed        bool
+}
+
+func extractOAuthClientAuth(r *http.Request) oauthClientAuth {
+	// Use PostForm (body only) so client_secret can never be accepted via URL query.
+	formID := r.PostForm.Get("client_id")
+	formSecret := r.PostForm.Get("client_secret")
+	hasFormSecretParam := r.PostForm.Has("client_secret")
+	hasFormSecret := formSecret != ""
+
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	hasBasic := len(authHeader) >= 5 && strings.EqualFold(authHeader[:5], "Basic") &&
+		(len(authHeader) == 5 || authHeader[5] == ' ' || authHeader[5] == '\t')
+	if hasBasic {
+		if hasFormSecretParam {
+			return oauthClientAuth{clientID: formID, mixed: true}
+		}
+		if len(authHeader) <= 6 {
+			return oauthClientAuth{clientID: formID, badBasic: true}
+		}
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(authHeader[6:]))
+		if err != nil {
+			return oauthClientAuth{clientID: formID, badBasic: true}
+		}
+		colon := strings.IndexByte(string(raw), ':')
+		if colon <= 0 {
+			return oauthClientAuth{clientID: formID, badBasic: true}
+		}
+		rawID := string(raw[:colon])
+		rawSec := string(raw[colon+1:])
+		id, err1 := url.QueryUnescape(rawID)
+		sec, err2 := url.QueryUnescape(rawSec)
+		if err1 != nil {
+			id = rawID
+		}
+		if err2 != nil {
+			sec = rawSec
+		}
+		if id == "" || sec == "" {
+			return oauthClientAuth{clientID: id, badBasic: true}
+		}
+		if formID != "" && formID != id {
+			return oauthClientAuth{clientID: id, mixed: true}
+		}
+		return oauthClientAuth{
+			method:       "client_secret_basic",
+			clientID:     id,
+			clientSecret: sec,
+		}
+	}
+	if hasFormSecret {
+		return oauthClientAuth{
+			method:       "client_secret_post",
+			clientID:     formID,
+			clientSecret: formSecret,
+		}
+	}
+	return oauthClientAuth{
+		method:   "none",
+		clientID: formID,
+	}
+}
+
+func verifyOAuthClientAuthLocked(st *oauthStore, expectedClientID string, auth oauthClientAuth) (ok bool, wantBasic bool) {
+	c := st.clients[expectedClientID]
+	if c == nil {
+		return false, false
+	}
+	want := c.authMethod()
+	switch want {
+	case "none":
+		if auth.method != "none" {
+			return false, false
+		}
+		if auth.clientID != "" && auth.clientID != expectedClientID {
+			return false, false
+		}
+		return true, false
+	case "client_secret_post":
+		if auth.method != "client_secret_post" || auth.clientID != expectedClientID || c.ClientSecretSHA256 == "" {
+			return false, false
+		}
+		return subtle.ConstantTimeCompare([]byte(hashToken(auth.clientSecret)), []byte(c.ClientSecretSHA256)) == 1, false
+	case "client_secret_basic":
+		if auth.method != "client_secret_basic" || auth.clientID != expectedClientID || c.ClientSecretSHA256 == "" {
+			return false, true
+		}
+		return subtle.ConstantTimeCompare([]byte(hashToken(auth.clientSecret)), []byte(c.ClientSecretSHA256)) == 1, true
+	default:
+		return false, false
+	}
+}
+
+func writeOAuthClientAuthError(w http.ResponseWriter, wantBasic bool, desc string) {
+	if wantBasic {
+		w.Header().Set("WWW-Authenticate", `Basic realm="oauth"`)
+	}
+	writeOAuthError(w, http.StatusUnauthorized, "invalid_client", desc)
 }
 
 // ---- Token endpoint --------------------------------------------------------
@@ -1152,10 +1441,21 @@ func (s *server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
+	auth := extractOAuthClientAuth(r)
+	if auth.mixed {
+		s.oauthAudit("oauth_token", auth.clientID, "", "mixed_client_auth", false)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "do not mix client authentication methods")
+		return
+	}
+	if auth.badBasic {
+		s.oauthAudit("oauth_token", auth.clientID, "", "invalid_client_auth", false)
+		writeOAuthClientAuthError(w, true, "malformed Basic authorization header")
+		return
+	}
 	code := r.Form.Get("code")
 	redirectURI := r.Form.Get("redirect_uri")
 	verifier := r.Form.Get("code_verifier")
-	clientID := r.Form.Get("client_id")
+	clientID := auth.clientID
 	resource := r.Form.Get("resource")
 	if code == "" || verifier == "" || redirectURI == "" || clientID == "" {
 		s.oauthAudit("oauth_token", clientID, "", "missing_parameters", false)
@@ -1201,6 +1501,12 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		st.mu.Unlock()
 		s.oauthAudit("oauth_token", clientID, redirectURI, "client_or_redirect_mismatch", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id or redirect_uri mismatch")
+		return
+	}
+	if authOK, wantBasic := verifyOAuthClientAuthLocked(st, rec.ClientID, auth); !authOK {
+		st.mu.Unlock()
+		s.oauthAudit("oauth_token", clientID, auth.method, "invalid_client_auth", false)
+		writeOAuthClientAuthError(w, wantBasic, "client authentication failed")
 		return
 	}
 	if resource != "" && rec.Resource != "" && strings.TrimSuffix(resource, "/") != strings.TrimSuffix(rec.Resource, "/") {
@@ -1272,9 +1578,20 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
+	auth := extractOAuthClientAuth(r)
+	if auth.mixed {
+		s.oauthAudit("oauth_token", auth.clientID, "", "mixed_client_auth", false)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "do not mix client authentication methods")
+		return
+	}
+	if auth.badBasic {
+		s.oauthAudit("oauth_token", auth.clientID, "", "invalid_client_auth", false)
+		writeOAuthClientAuthError(w, true, "malformed Basic authorization header")
+		return
+	}
 	refresh := r.Form.Get("refresh_token")
-	clientID := r.Form.Get("client_id")
-	resource := r.Form.Get("resource")
+	clientID := auth.clientID
+	resource := strings.TrimSuffix(r.Form.Get("resource"), "/")
 	if refresh == "" {
 		s.oauthAudit("oauth_token", clientID, "", "missing_refresh_token", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
@@ -1291,8 +1608,42 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	st.pruneLocked()
 	now := time.Now().Unix()
 	if rec, replayed := st.revokedRefresh[hash]; replayed {
-		// OAuth 2.1 §4.3.1: replay of a previously rotated refresh token
-		// revokes the entire grant family immediately.
+		// Short in-memory idempotency grace window (oauthRefreshGraceTTL):
+		// absorbs concurrent multi-tab refreshes and transient retries for the
+		// exact same client_id + resource without extending token lifetime.
+		if gr := st.refreshGrace[hash]; gr != nil && gr.GraceUntil > now {
+			if g, alive := st.grants[gr.GrantID]; alive && g.RefreshesAt > now && g.AccessExpiresAt > now {
+				clientMatches := clientID == "" || gr.ClientID == clientID
+				resourceMatches := gr.Resource == resource
+				if clientMatches && resourceMatches {
+					if authOK, wantBasic := verifyOAuthClientAuthLocked(st, gr.ClientID, auth); !authOK {
+						st.mu.Unlock()
+						s.oauthAudit("oauth_token", clientID, auth.method, "invalid_client_auth", false)
+						writeOAuthClientAuthError(w, wantBasic, "client authentication failed")
+						return
+					}
+					expiresIn := int(gr.AccessExpAt - now)
+					if expiresIn < 1 {
+						expiresIn = 1
+					}
+					grClientID := gr.ClientID
+					grAccess := gr.AccessToken
+					grRefresh := gr.RefreshToken
+					st.mu.Unlock()
+					s.oauthAudit("oauth_token", grClientID, "", "token_refresh_grace", true)
+					writeOAuthJSON(w, http.StatusOK, map[string]any{
+						"access_token":  grAccess,
+						"token_type":    "Bearer",
+						"expires_in":    expiresIn,
+						"refresh_token": grRefresh,
+						"scope":         "",
+					})
+					return
+				}
+			}
+		}
+		// Outside the grace window (or mismatched client/resource): OAuth 2.1
+		// §4.3.1 replay detection revokes the entire grant family immediately.
 		st.deleteGrantLocked(rec.GrantID)
 		st.saveLocked()
 		st.mu.Unlock()
@@ -1319,6 +1670,12 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
+	if authOK, wantBasic := verifyOAuthClientAuthLocked(st, grant.ClientID, auth); !authOK {
+		st.mu.Unlock()
+		s.oauthAudit("oauth_token", clientID, auth.method, "invalid_client_auth", false)
+		writeOAuthClientAuthError(w, wantBasic, "client authentication failed")
+		return
+	}
 	access, err := randomOpaqueToken()
 	if err != nil {
 		st.mu.Unlock()
@@ -1331,9 +1688,9 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
 		return
 	}
-	// Rotation: the presented refresh token stops working immediately and is
-	// remembered for reuse detection until the grant expires, is revoked, or
-	// ages out past the per-grant/global FIFO cap.
+	// Rotation: the presented refresh token stops working for fresh rotations
+	// immediately, is remembered for reuse detection, and gets a short
+	// in-memory idempotency grace window for concurrent refreshes.
 	grantClientID := grant.ClientID
 	st.recordRevokedRefreshLocked(hash, grant.ID, now)
 	if grant.AccessSHA256 != "" {
@@ -1345,6 +1702,23 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	grant.RefreshesAt = now + int64(oauthRefreshTTL.Seconds())
 	grant.LastUsedAt = now
 	st.putGrantLocked(grant)
+	// A fresh rotation supersedes any earlier grace entry for this grant:
+	// the client has already received and used the newer refresh token.
+	for rh, gr := range st.refreshGrace {
+		if gr.GrantID == grant.ID {
+			delete(st.refreshGrace, rh)
+		}
+	}
+	st.refreshGrace[hash] = &oauthRefreshGrace{
+		GrantID:      grant.ID,
+		ClientID:     grantClientID,
+		Resource:     resource,
+		AccessToken:  access,
+		RefreshToken: newRefresh,
+		AccessExpAt:  grant.AccessExpiresAt,
+		GraceUntil:   now + int64(oauthRefreshGraceTTL.Seconds()),
+	}
+	st.pruneRefreshGraceLocked(now)
 	st.saveLocked()
 	st.mu.Unlock()
 
@@ -1374,7 +1748,18 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
 		return
 	}
-	token := r.Form.Get("token")
+	auth := extractOAuthClientAuth(r)
+	if auth.mixed {
+		s.oauthAudit("oauth_revoke", auth.clientID, "", "mixed_client_auth", false)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "do not mix client authentication methods")
+		return
+	}
+	if auth.badBasic {
+		s.oauthAudit("oauth_revoke", auth.clientID, "", "invalid_client_auth", false)
+		writeOAuthClientAuthError(w, true, "malformed Basic authorization header")
+		return
+	}
+	token := r.PostForm.Get("token")
 	if token == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "token is required")
 		return
@@ -1383,13 +1768,46 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	st := s.oauthStoreRef()
 	st.mu.Lock()
 	st.pruneLocked()
+	// RFC 7009 §2.1: authenticate the caller BEFORE looking up the token so
+	// unknown tokens do not behave differently from valid ones (no oracle).
+	if auth.clientID != "" || auth.method != "none" {
+		if authOK, wantBasic := verifyOAuthClientAuthLocked(st, auth.clientID, auth); !authOK {
+			st.mu.Unlock()
+			s.oauthAudit("oauth_revoke", auth.clientID, auth.method, "invalid_client_auth", false)
+			writeOAuthClientAuthError(w, wantBasic, "client authentication failed")
+			return
+		}
+	}
 	changed := false
+	revokeIfOwned := func(grantID string, g *oauthGrant) {
+		if g == nil {
+			return
+		}
+		if auth.clientID != "" {
+			if g.ClientID != auth.clientID {
+				// RFC 7009 §2.2: do not revoke another client's token, still return 200.
+				return
+			}
+		} else {
+			// Unauthenticated revocation is only permitted for public ("none") clients.
+			c := st.clients[g.ClientID]
+			if c == nil || c.authMethod() != "none" {
+				return
+			}
+		}
+		st.deleteGrantLocked(grantID)
+		changed = true
+	}
 	for id, g := range st.grants {
 		if subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 ||
 			subtle.ConstantTimeCompare([]byte(g.RefreshSHA256), []byte(hash)) == 1 {
-			st.deleteGrantLocked(id)
-			changed = true
+			revokeIfOwned(id, g)
 			break
+		}
+	}
+	if !changed {
+		if gr := st.refreshGrace[hash]; gr != nil {
+			revokeIfOwned(gr.GrantID, st.grants[gr.GrantID])
 		}
 	}
 	if changed {
@@ -1397,7 +1815,7 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	st.mu.Unlock()
 	// RFC 7009: always 200, even for unknown tokens.
-	s.oauthAuditCredential("oauth_revoke", "", token, "revoked", changed)
+	s.oauthAuditCredential("oauth_revoke", auth.clientID, token, "revoked", changed)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 }
@@ -1523,14 +1941,65 @@ func (u *localUI) handleOAuthPairing(w http.ResponseWriter, r *http.Request) {
 	code, expiresAt, lockedUntil := u.server.currentPairingCode()
 	now := time.Now()
 	locked := now.Before(lockedUntil)
+	winOpen, winUntil := u.server.pairingWindowStatus()
+	winRemain := 0
+	if winOpen {
+		winRemain = int(winUntil.Sub(now).Seconds())
+		if winRemain < 0 {
+			winRemain = 0
+		}
+	}
 	writeJSON(w, map[string]any{
-		"ok":              true,
-		"code":            code,
-		"expires_at":      expiresAt,
-		"expires_in_sec":  int(expiresAt.Sub(now).Seconds()),
-		"locked":          locked,
-		"locked_until":    lockedUntil,
-		"remaining_tries": u.server.pairingRemainingTries(),
+		"ok":                   true,
+		"code":                 code,
+		"expires_at":           expiresAt,
+		"expires_in_sec":       int(expiresAt.Sub(now).Seconds()),
+		"locked":               locked,
+		"locked_until":         lockedUntil,
+		"remaining_tries":      u.server.pairingRemainingTries(),
+		"window_open":          winOpen,
+		"window_remaining_sec": winRemain,
+	})
+}
+
+func (u *localUI) handleOAuthPairingWindow(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req struct {
+		Open    bool `json:"open"`
+		Minutes int  `json:"minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if !req.Open {
+		u.server.closePairingWindow()
+		writeJSON(w, map[string]any{"ok": true, "open": false, "state": u.state()})
+		return
+	}
+	dur := oauthPairingWindowTTL
+	if req.Minutes > 0 {
+		dur = time.Duration(req.Minutes) * time.Minute
+	}
+	code, until, err := u.server.openPairingWindow(dur)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":            true,
+		"open":          true,
+		"code":          code,
+		"until":         until,
+		"remaining_sec": int(time.Until(until).Seconds()),
+		"state":         u.state(),
 	})
 }
 

@@ -1,0 +1,601 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func registerClientWithMethod(t *testing.T, s *server, method string) (clientID, clientSecret string) {
+	t.Helper()
+	body := jsonBody(t, map[string]any{
+		"client_name":                "TestClient-" + method,
+		"redirect_uris":              []string{"https://client.example.com/cb"},
+		"token_endpoint_auth_method": method,
+	})
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/register", body, map[string]string{
+		"Content-Type": "application/json",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register (%s) expected 201, got %d: %s", method, rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["token_endpoint_auth_method"] != method {
+		t.Fatalf("token_endpoint_auth_method = %v, want %q", resp["token_endpoint_auth_method"], method)
+	}
+	id, _ := resp["client_id"].(string)
+	sec, _ := resp["client_secret"].(string)
+	if method == "none" && sec != "" {
+		t.Fatalf("public client should not receive client_secret")
+	}
+	if method != "none" && sec == "" {
+		t.Fatalf("confidential client (%s) must receive client_secret", method)
+	}
+	return id, sec
+}
+
+func issueAuthCodeForClient(t *testing.T, s *server, clientID, redirectURI, challenge, resource string) string {
+	t.Helper()
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {resource},
+		"state":                 {"st1"},
+	}
+	getRec := oauthRequest(t, s, http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("authorize GET expected 200, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	csrf := extractFormCSRF(t, getRec.Body.String())
+	pairingCode, _, _ := s.currentPairingCode()
+	form := url.Values{"csrf": {csrf}, "code": {pairingCode}}.Encode()
+	postRec := oauthRequest(t, s, http.MethodPost, "/oauth/authorize", []byte(form), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if postRec.Code != http.StatusFound {
+		t.Fatalf("authorize POST expected 302, got %d: %s", postRec.Code, postRec.Body.String())
+	}
+	loc, err := url.Parse(postRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc.Query().Get("code")
+}
+
+func TestOAuthClientSecretPostAndBasic(t *testing.T) {
+	for _, method := range []string{"client_secret_post", "client_secret_basic"} {
+		t.Run(method, func(t *testing.T) {
+			s := newOAuthTestServer(t)
+			clientID, clientSecret := registerClientWithMethod(t, s, method)
+
+			// Persisted oauth.json must never contain the plaintext client_secret.
+			rawState, err := os.ReadFile(filepath.Join(s.defaultRoot(), ".runtime", "oauth.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawState), clientSecret) {
+				t.Fatalf("oauth.json contains plaintext client_secret")
+			}
+
+			verifier, challenge := pkcePair()
+			const redirect = "https://client.example.com/cb"
+			const resource = "http://127.0.0.1:8787/mcp"
+			code := issueAuthCodeForClient(t, s, clientID, redirect, challenge, resource)
+
+			// 1. Missing secret must be rejected with 401.
+			badForm := url.Values{
+				"grant_type":    {"authorization_code"},
+				"code":          {code},
+				"redirect_uri":  {redirect},
+				"client_id":     {clientID},
+				"code_verifier": {verifier},
+				"resource":      {resource},
+			}.Encode()
+			badRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(badForm), map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+			})
+			if badRec.Code != http.StatusUnauthorized {
+				t.Fatalf("missing secret expected 401, got %d: %s", badRec.Code, badRec.Body.String())
+			}
+
+			// 2. Mixing Basic + form client_secret must be rejected with 400.
+			mixForm := url.Values{
+				"grant_type":    {"authorization_code"},
+				"code":          {code},
+				"redirect_uri":  {redirect},
+				"client_id":     {clientID},
+				"client_secret": {clientSecret},
+				"code_verifier": {verifier},
+			}.Encode()
+			basicHdr := "Basic " + base64.StdEncoding.EncodeToString([]byte(clientID+":"+clientSecret))
+			mixRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(mixForm), map[string]string{
+				"Content-Type":  "application/x-www-form-urlencoded",
+				"Authorization": basicHdr,
+			})
+			if mixRec.Code != http.StatusBadRequest {
+				t.Fatalf("mixed auth expected 400, got %d: %s", mixRec.Code, mixRec.Body.String())
+			}
+
+			// 3. Correct authentication succeeds.
+			headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			vals := url.Values{
+				"grant_type":    {"authorization_code"},
+				"code":          {code},
+				"redirect_uri":  {redirect},
+				"code_verifier": {verifier},
+				"resource":      {resource},
+			}
+			if method == "client_secret_post" {
+				vals.Set("client_id", clientID)
+				vals.Set("client_secret", clientSecret)
+			} else {
+				headers["Authorization"] = basicHdr
+			}
+			okRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(vals.Encode()), headers)
+			if okRec.Code != http.StatusOK {
+				t.Fatalf("valid %s token exchange expected 200, got %d: %s", method, okRec.Code, okRec.Body.String())
+			}
+			var tok map[string]any
+			if err := json.Unmarshal(okRec.Body.Bytes(), &tok); err != nil {
+				t.Fatal(err)
+			}
+			refreshTok, _ := tok["refresh_token"].(string)
+			if refreshTok == "" {
+				t.Fatal("missing refresh_token")
+			}
+
+			// 4. Refresh with wrong secret fails with 401.
+			wrongVals := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshTok}}
+			wrongHdr := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			if method == "client_secret_post" {
+				wrongVals.Set("client_id", clientID)
+				wrongVals.Set("client_secret", "wrong-secret")
+			} else {
+				wrongHdr["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(clientID+":wrong-secret"))
+			}
+			wRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(wrongVals.Encode()), wrongHdr)
+			if wRec.Code != http.StatusUnauthorized {
+				t.Fatalf("wrong secret refresh expected 401, got %d", wRec.Code)
+			}
+
+			// 5. Refresh with correct secret succeeds.
+			refVals := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshTok}, "resource": {resource}}
+			refHdr := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			if method == "client_secret_post" {
+				refVals.Set("client_id", clientID)
+				refVals.Set("client_secret", clientSecret)
+			} else {
+				refHdr["Authorization"] = basicHdr
+			}
+			rRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(refVals.Encode()), refHdr)
+			if rRec.Code != http.StatusOK {
+				t.Fatalf("valid %s refresh expected 200, got %d: %s", method, rRec.Code, rRec.Body.String())
+			}
+			var refTok map[string]any
+			if err := json.Unmarshal(rRec.Body.Bytes(), &refTok); err != nil {
+				t.Fatal(err)
+			}
+			newAccess, _ := refTok["access_token"].(string)
+
+			// 6. Revoke with wrong secret fails with 401 and keeps grant alive.
+			badRevVals := url.Values{"token": {newAccess}}
+			badRevHdr := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			if method == "client_secret_post" {
+				badRevVals.Set("client_id", clientID)
+				badRevVals.Set("client_secret", "wrong-secret")
+			} else {
+				badRevHdr["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(clientID+":wrong-secret"))
+			}
+			badRevRec := oauthRequest(t, s, http.MethodPost, "/oauth/revoke", []byte(badRevVals.Encode()), badRevHdr)
+			if badRevRec.Code != http.StatusUnauthorized {
+				t.Fatalf("wrong secret revoke expected 401, got %d: %s", badRevRec.Code, badRevRec.Body.String())
+			}
+			if _, ok := s.oauthAuthenticateBearer(newAccess); !ok {
+				t.Fatal("grant should remain valid after failed revoke auth")
+			}
+
+			// 7. Revoke with valid secret succeeds and invalidates the access token.
+			revVals := url.Values{"token": {newAccess}}
+			revHdr := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			if method == "client_secret_post" {
+				revVals.Set("client_id", clientID)
+				revVals.Set("client_secret", clientSecret)
+			} else {
+				revHdr["Authorization"] = basicHdr
+			}
+			revRec := oauthRequest(t, s, http.MethodPost, "/oauth/revoke", []byte(revVals.Encode()), revHdr)
+			if revRec.Code != http.StatusOK {
+				t.Fatalf("valid %s revoke expected 200, got %d: %s", method, revRec.Code, revRec.Body.String())
+			}
+			if _, ok := s.oauthAuthenticateBearer(newAccess); ok {
+				t.Fatal("access token should be revoked after valid /oauth/revoke")
+			}
+		})
+	}
+}
+
+func TestOAuthRefreshGraceWindowAndExpiryReplay(t *testing.T) {
+	s := newOAuthTestServer(t)
+	clientID, _ := registerClientWithMethod(t, s, "none")
+	verifier, challenge := pkcePair()
+	const redirect = "https://client.example.com/cb"
+	const resource = "http://127.0.0.1:8787/mcp"
+	code := issueAuthCodeForClient(t, s, clientID, redirect, challenge, resource)
+
+	// Exchange code for initial tokens.
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirect},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}.Encode()
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(form), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token exchange expected 200, got %d", rec.Code)
+	}
+	var tok1 map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &tok1)
+	rt1 := tok1["refresh_token"].(string)
+
+	// First refresh rotates rt1 -> rt2.
+	refForm := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {rt1},
+		"client_id":     {clientID},
+		"resource":      {resource},
+	}.Encode()
+	rec2 := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(refForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("first refresh expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var tok2 map[string]any
+	_ = json.Unmarshal(rec2.Body.Bytes(), &tok2)
+
+	// Second concurrent refresh with rt1 inside the 20s grace window returns the
+	// exact same token pair idempotently and keeps the grant alive.
+	rec3 := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(refForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("grace-window refresh expected 200, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var tok3 map[string]any
+	_ = json.Unmarshal(rec3.Body.Bytes(), &tok3)
+	if tok3["access_token"] != tok2["access_token"] || tok3["refresh_token"] != tok2["refresh_token"] {
+		t.Fatalf("grace-window response should be idempotent:\n  got  %+v\n  want %+v", tok3, tok2)
+	}
+	if ev := findAuditEvent(readAuditEvents(t, s), "oauth_token", "token_refresh_grace"); ev == nil {
+		t.Fatal("expected token_refresh_grace audit event")
+	}
+
+	// Expire the grace window and replay rt1 again -> must revoke the grant family.
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	if gr := st.refreshGrace[hashToken(rt1)]; gr != nil {
+		gr.GraceUntil = time.Now().Unix() - 1
+	}
+	st.mu.Unlock()
+
+	rec4 := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(refForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec4.Code != http.StatusBadRequest {
+		t.Fatalf("post-grace replay expected 400, got %d: %s", rec4.Code, rec4.Body.String())
+	}
+	if _, ok := s.oauthAuthenticateBearer(tok2["access_token"].(string)); ok {
+		t.Fatal("access token should be revoked after post-grace refresh replay")
+	}
+}
+
+func TestPublicPairingWindowGate(t *testing.T) {
+	s := newOAuthTestServer(t)
+	rs, err := loadSettings(filepath.Join(s.defaultRoot(), ".runtime", "settings.json"), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.settings = rs
+
+	regBody := jsonBody(t, map[string]any{
+		"client_name":   "RemoteClient",
+		"redirect_uris": []string{"https://client.example.com/cb"},
+	})
+	remoteHeaders := map[string]string{
+		"Content-Type":      "application/json",
+		"X-Forwarded-Proto": "https",
+		"X-Forwarded-For":   "203.0.113.10",
+	}
+
+	// 1. By default, remote /oauth/register is locked (403).
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/register", regBody, remoteHeaders)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("locked public register expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ev := findAuditEvent(readAuditEvents(t, s), "oauth_register", "pairing_closed"); ev == nil {
+		t.Fatal("expected pairing_closed audit event")
+	}
+
+	// 2. Direct loopback /oauth/register remains allowed without opening the window.
+	localRec := oauthRequest(t, s, http.MethodPost, "/oauth/register", regBody, map[string]string{
+		"Content-Type": "application/json",
+	})
+	if localRec.Code != http.StatusCreated {
+		t.Fatalf("loopback register expected 201, got %d: %s", localRec.Code, localRec.Body.String())
+	}
+
+	// 3. Opening the pairing window allows remote registration.
+	if _, _, err := s.openPairingWindow(5 * time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	openRec := oauthRequest(t, s, http.MethodPost, "/oauth/register", regBody, remoteHeaders)
+	if openRec.Code != http.StatusCreated {
+		t.Fatalf("open-window public register expected 201, got %d: %s", openRec.Code, openRec.Body.String())
+	}
+
+	// 4. Locking the window again blocks remote registration.
+	s.closePairingWindow()
+	closedRec := oauthRequest(t, s, http.MethodPost, "/oauth/register", regBody, remoteHeaders)
+	if closedRec.Code != http.StatusForbidden {
+		t.Fatalf("re-locked public register expected 403, got %d", closedRec.Code)
+	}
+}
+
+func TestFilteredEnvStripsExtendedSensitiveNames(t *testing.T) {
+	t.Setenv("TEST_PRIVATE_KEY", "secret-val")
+	t.Setenv("TEST_ACCESS_KEY_ID", "ak-val")
+	t.Setenv("TEST_AUTH_KEY", "auth-val")
+	t.Setenv("LOCALUSE_BENIGN_VAR", "keep-me")
+
+	env := filteredEnv()
+	joined := "\n" + strings.Join(env, "\n") + "\n"
+	for _, blocked := range []string{"TEST_PRIVATE_KEY=", "TEST_ACCESS_KEY_ID=", "TEST_AUTH_KEY="} {
+		if strings.Contains(joined, "\n"+blocked) {
+			t.Fatalf("filteredEnv failed to strip %s", blocked)
+		}
+	}
+	if !strings.Contains(joined, "\nLOCALUSE_BENIGN_VAR=keep-me\n") {
+		t.Fatal("filteredEnv stripped a benign variable")
+	}
+}
+
+func extractFormCSRF(t *testing.T, html string) string {
+	t.Helper()
+	const marker = `name="csrf" value="`
+	i := strings.Index(html, marker)
+	if i < 0 {
+		t.Fatalf("csrf input not found in consent HTML")
+	}
+	rest := html[i+len(marker):]
+	j := strings.IndexByte(rest, '"')
+	if j <= 0 {
+		t.Fatalf("malformed csrf input in consent HTML")
+	}
+	return rest[:j]
+}
+
+func TestOAuthClientAuthMethodMismatchAndWWWAuthenticate(t *testing.T) {
+	s := newOAuthTestServer(t)
+	basicID, basicSec := registerClientWithMethod(t, s, "client_secret_basic")
+	pubID, _ := registerClientWithMethod(t, s, "none")
+
+	verifier, challenge := pkcePair()
+	const redirect = "https://client.example.com/cb"
+	const resource = "http://127.0.0.1:8787/mcp"
+
+	// 1. client_secret_basic client presenting form client_secret must get 401 + WWW-Authenticate: Basic.
+	code := issueAuthCodeForClient(t, s, basicID, redirect, challenge, resource)
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirect},
+		"client_id":     {basicID},
+		"client_secret": {basicSec},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}.Encode()
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(form), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("basic client using form secret expected 401, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.HasPrefix(rec.Header().Get("WWW-Authenticate"), "Basic ") {
+		t.Fatalf("expected WWW-Authenticate: Basic header, got %q", rec.Header().Get("WWW-Authenticate"))
+	}
+
+	// 2. Public ("none") client presenting a client_secret must be rejected with 401.
+	pubCode := issueAuthCodeForClient(t, s, pubID, redirect, challenge, resource)
+	pubForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {pubCode},
+		"redirect_uri":  {redirect},
+		"client_id":     {pubID},
+		"client_secret": {"unexpected-secret"},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}.Encode()
+	pubRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(pubForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if pubRec.Code != http.StatusUnauthorized {
+		t.Fatalf("public client sending secret expected 401, got %d: %s", pubRec.Code, pubRec.Body.String())
+	}
+}
+
+func TestOAuthConcurrentRefreshGraceRace(t *testing.T) {
+	s := newOAuthTestServer(t)
+	clientID, _ := registerClientWithMethod(t, s, "none")
+	verifier, challenge := pkcePair()
+	const redirect = "https://client.example.com/cb"
+	const resource = "http://127.0.0.1:8787/mcp"
+	code := issueAuthCodeForClient(t, s, clientID, redirect, challenge, resource)
+
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirect},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}.Encode()
+	rec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(form), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token exchange expected 200, got %d", rec.Code)
+	}
+	var tok1 map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &tok1)
+	rt1 := tok1["refresh_token"].(string)
+
+	const workers = 6
+	refBody := []byte(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {rt1},
+		"client_id":     {clientID},
+		"resource":      {resource},
+	}.Encode())
+
+	type result struct {
+		code    int
+		access  string
+		refresh string
+	}
+	results := make([]result, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			r := oauthRequest(t, s, http.MethodPost, "/oauth/token", refBody, map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+			})
+			var m map[string]any
+			_ = json.Unmarshal(r.Body.Bytes(), &m)
+			acc, _ := m["access_token"].(string)
+			ref, _ := m["refresh_token"].(string)
+			results[idx] = result{code: r.Code, access: acc, refresh: ref}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	wantAccess, wantRefresh := results[0].access, results[0].refresh
+	if wantAccess == "" || wantRefresh == "" {
+		t.Fatalf("worker 0 missing tokens: %+v", results[0])
+	}
+	for i, res := range results {
+		if res.code != http.StatusOK {
+			t.Fatalf("worker %d got HTTP %d, want 200", i, res.code)
+		}
+		if res.access != wantAccess || res.refresh != wantRefresh {
+			t.Fatalf("worker %d diverged: got (%q,%q), want (%q,%q)", i, res.access, res.refresh, wantAccess, wantRefresh)
+		}
+	}
+	if _, ok := s.oauthAuthenticateBearer(wantAccess); !ok {
+		t.Fatal("grant should remain active after concurrent grace-window refreshes")
+	}
+}
+
+func TestIsLoopbackRejectsSpoofedHostFromRemoteAddr(t *testing.T) {
+	s := newOAuthTestServer(t)
+	rs, err := loadSettings(filepath.Join(s.defaultRoot(), ".runtime", "settings.json"), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.settings = rs
+
+	regBody := jsonBody(t, map[string]any{
+		"client_name":   "SpoofedClient",
+		"redirect_uris": []string{"https://client.example.com/cb"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(regBody))
+	req.RemoteAddr = "203.0.113.10:54321"
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback RemoteAddr with spoofed loopback Host expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOAuthQueryClientSecretRejectedAndRevokeOracleHardened(t *testing.T) {
+	s := newOAuthTestServer(t)
+	clientID, clientSecret := registerClientWithMethod(t, s, "client_secret_post")
+	verifier, challenge := pkcePair()
+	const redirect = "https://client.example.com/cb"
+	const resource = "http://127.0.0.1:8787/mcp"
+	code := issueAuthCodeForClient(t, s, clientID, redirect, challenge, resource)
+
+	// 1. Passing client_secret in URL query must NOT authenticate client_secret_post.
+	qForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirect},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}.Encode()
+	qRec := oauthRequest(t, s, http.MethodPost, "/oauth/token?client_secret="+url.QueryEscape(clientSecret), []byte(qForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if qRec.Code != http.StatusUnauthorized {
+		t.Fatalf("query client_secret expected 401, got %d: %s", qRec.Code, qRec.Body.String())
+	}
+
+	// 2. Revoking an unknown token with wrong secret still returns 401 (no token-existence oracle).
+	badRev := url.Values{
+		"token":         {"nonexistent-token"},
+		"client_id":     {clientID},
+		"client_secret": {"wrong-secret"},
+	}.Encode()
+	revRec := oauthRequest(t, s, http.MethodPost, "/oauth/revoke", []byte(badRev), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if revRec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong secret on unknown token revoke expected 401, got %d: %s", revRec.Code, revRec.Body.String())
+	}
+
+	// 3. Empty RemoteAddr fails closed on public pairing gate.
+	rs, err := loadSettings(filepath.Join(s.defaultRoot(), ".runtime", "settings.json"), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.settings = rs
+	regBody := jsonBody(t, map[string]any{
+		"client_name":   "EmptyRemoteClient",
+		"redirect_uris": []string{"https://client.example.com/cb"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(regBody))
+	req.RemoteAddr = ""
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("empty RemoteAddr expected 403 (fail-closed), got %d: %s", rec.Code, rec.Body.String())
+	}
+}
