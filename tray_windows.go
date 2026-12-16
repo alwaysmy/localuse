@@ -485,25 +485,25 @@ func openConsole() {
 	}
 }
 
-// endpointURL is the address a client should be registered with: the public one
-// when the tunnel is published, otherwise the loopback one.
+// endpointURL is the OAuth MCP address a client should be registered with: the
+// public one when published, otherwise the loopback one (never includes the
+// legacy URL key).
 func (a *trayApp) endpointURL() string {
-	key := a.srv.currentKey()
 	if a.srv.ui != nil && a.srv.ui.tunnels != nil {
 		st := a.srv.ui.tunnels.Status()
 		a.nidMu.Lock()
 		a.tunnelOn = st.Enabled
 		a.nidMu.Unlock()
-		if st.Enabled && st.PublicURL != "" {
-			return st.PublicURL + "/mcp/" + key
-		}
+	}
+	if pub := a.srv.publicBaseURL(); pub != "" {
+		return pub + "/mcp"
 	}
 	if a.url != "" {
 		if i := strings.LastIndex(a.url, "/ui"); i > 0 {
-			return a.url[:i] + "/mcp/" + key
+			return a.url[:i] + "/mcp"
 		}
 	}
-	return "http://127.0.0.1:8787/mcp/" + key
+	return "http://127.0.0.1:8787/mcp"
 }
 
 func copyEndpoint() {

@@ -110,12 +110,20 @@ trace at all. Events are `oauth_register`, `oauth_authorize`, `oauth_token` and
 |---|---|
 | `registered` | Client registered; `detail` holds `<name> -> <redirect_uris>` |
 | `invalid_redirect_uri` | Registration rejected; `detail` holds the offending URI |
-| `unregistered_client` | Authorization requested with an unknown client_id; `detail` holds the `redirect_uri` |
+| `invalid_client_metadata` | Registration rejected due to malformed body or unsupported metadata |
+| `too_many_clients` | Registration rejected because the registered-client cap is full of active grants |
+| `unregistered_client` | Authorization requested or submitted with an unknown/expired `client_id` or `redirect_uri`; `detail` holds the `redirect_uri` |
+| `unsupported_response_type`, `pkce_required`, `invalid_code_challenge` | Authorization request rejected due to invalid OAuth/PKCE parameters |
+| `invalid_target` | Authorization or token refresh rejected because `resource` does not match this server |
+| `csrf_expired` | Consent POST rejected because the pending CSRF token is missing or expired |
 | `consent_shown` / `code_issued` | Consent page served / authorization code issued |
 | `pairing_rejected` / `pairing_locked` | Wrong pairing code / lockout after 6 failures |
 | `token_issued` / `token_refreshed` | Code exchanged / refresh token rotated |
 | `code_replay`, `refresh_replay` | Reuse detected; the grant was revoked |
-| `pkce_failed`, `invalid_or_expired_code`, `client_or_redirect_mismatch`, `resource_mismatch` | Token exchange rejected |
+| `missing_parameters`, `missing_refresh_token`, `unsupported_grant_type` | Token request rejected due to missing parameters or unsupported `grant_type` |
+| `invalid_code_verifier`, `pkce_failed`, `invalid_or_expired_code`, `client_or_redirect_mismatch`, `resource_mismatch`, `too_many_grants` | Authorization code token exchange rejected |
+| `invalid_refresh`, `refresh_client_mismatch` | Refresh token exchange rejected |
+| `revoked` | RFC 7009 token revocation processed (`ok: true` when a matching grant was revoked) |
 
 Tokens, authorization codes, PKCE verifiers and client secrets are **never**
 logged. Where a credential has to be identifiable for correlation, only a

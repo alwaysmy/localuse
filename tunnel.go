@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +37,8 @@ type tunnelStatus struct {
 
 // ---- Tailscale Funnel ----
 
+var errTailscaleNotFound = errors.New("tailscale CLI not found")
+
 type tailscaleFunnel struct {
 	port  int
 	runFn runFn
@@ -56,7 +60,7 @@ func (t *tailscaleFunnel) binPath() (string, error) {
 			return cand, nil
 		}
 	}
-	return "", fmt.Errorf("tailscale CLI not found")
+	return "", errTailscaleNotFound
 }
 
 // runFn executes the tailscale CLI. Tests replace it to exercise Status()
@@ -91,6 +95,8 @@ func (t *tailscaleFunnel) Status(ctx context.Context) (tunnelStatus, error) {
 		if st, ok := parseFunnelStatusJSON(t.Name(), t.port, out); ok {
 			return st, nil
 		}
+	} else if errors.Is(err, errTailscaleNotFound) {
+		return tunnelStatus{Provider: t.Name()}, err
 	}
 	text, terr := t.run(ctx, "funnel", "status")
 	if terr != nil && text == "" {
@@ -137,28 +143,42 @@ func parseFunnelStatusJSON(provider string, port int, out string) (tunnelStatus,
 	}
 	// Only entries whose AllowFunnel flag is true are reachable from the
 	// internet; a plain `tailscale serve` entry leaves it false or absent.
-	best := ""
-	bestProxies := false
+	// Filter out non-Web (e.g. raw TCP) entries that have no matching Web
+	// handler, and when port > 0 require a handler proxying our local port so
+	// another service's Funnel is not falsely reported as ours.
+	var candidates []string
 	for hostPort, allowed := range cfg.AllowFunnel {
 		if !allowed {
 			continue
 		}
-		web := cfg.Web[hostPort]
-		proxiesThis := handlerProxiesPort(web, port)
-		switch {
-		case best == "":
-			best, bestProxies = hostPort, proxiesThis
-		case proxiesThis && !bestProxies:
-			// Prefer the entry that actually fronts this server.
-			best, bestProxies = hostPort, true
+		web, hasWeb := cfg.Web[hostPort]
+		if !hasWeb {
+			continue
 		}
+		if port > 0 && !handlerProxiesPort(web, port) {
+			continue
+		}
+		candidates = append(candidates, hostPort)
 	}
-	if best == "" {
+	if len(candidates) == 0 {
 		return st, true
 	}
+	sort.Slice(candidates, func(i, j int) bool {
+		i443 := isPort443(candidates[i])
+		j443 := isPort443(candidates[j])
+		if i443 != j443 {
+			return i443
+		}
+		return candidates[i] < candidates[j]
+	})
 	st.Enabled = true
-	st.PublicURL = "https://" + hostOnly(best)
+	st.PublicURL = "https://" + hostOnly(candidates[0])
 	return st, true
+}
+
+func isPort443(hostPort string) bool {
+	_, p, err := net.SplitHostPort(hostPort)
+	return err == nil && p == "443"
 }
 
 // handlerProxiesPort reports whether any handler forwards to this port on the

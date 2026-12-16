@@ -175,3 +175,80 @@ func TestOAuthAuditNeverStoresCredentials(t *testing.T) {
 		t.Fatalf("credential fingerprint is too long to be safe: %q", ev.Credential)
 	}
 }
+
+func TestOAuthAuditTruncatesLongClientID(t *testing.T) {
+	s := newOAuthTestServer(t)
+	longID := strings.Repeat("x", 300)
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {longID},
+		"redirect_uri":          {"https://example.com/cb"},
+		"code_challenge":        {strings.Repeat("a", 43)},
+		"code_challenge_method": {"S256"},
+	}
+	rec := oauthRequest(t, s, "GET", "/oauth/authorize?"+q.Encode(), nil, nil)
+	if rec.Code != 400 {
+		t.Fatalf("expected 400, got %d", rec.Code)
+	}
+	events := readAuditEvents(t, s)
+	ev := findAuditEvent(events, "oauth_authorize", "unregistered_client")
+	if ev == nil {
+		t.Fatalf("missing unregistered_client event: %+v", events)
+	}
+	if len(ev.ClientID) != 131 || !strings.HasSuffix(ev.ClientID, "...") {
+		t.Fatalf("expected truncated client_id (128 + '...'), got len=%d %q", len(ev.ClientID), ev.ClientID)
+	}
+}
+
+func TestOAuthAuditRejectionBranches(t *testing.T) {
+	s := newOAuthTestServer(t)
+
+	// 1. handleOAuthAuthorizePOST: csrf_expired
+	form := url.Values{"csrf": {"nonexistent-csrf"}, "code": {"123456"}}.Encode()
+	rec := oauthRequest(t, s, "POST", "/oauth/authorize", []byte(form),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if rec.Code != 400 {
+		t.Fatalf("csrf_expired expected 400, got %d", rec.Code)
+	}
+
+	// 2. handleOAuthToken: unsupported_grant_type
+	form = url.Values{"grant_type": {"client_credentials"}, "client_id": {"c1"}}.Encode()
+	rec = oauthRequest(t, s, "POST", "/oauth/token", []byte(form),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if rec.Code != 400 {
+		t.Fatalf("unsupported_grant_type expected 400, got %d", rec.Code)
+	}
+
+	// 3. oauthTokenRefresh: missing_refresh_token
+	form = url.Values{"grant_type": {"refresh_token"}, "client_id": {"c2"}}.Encode()
+	rec = oauthRequest(t, s, "POST", "/oauth/token", []byte(form),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if rec.Code != 400 {
+		t.Fatalf("missing_refresh_token expected 400, got %d", rec.Code)
+	}
+
+	// 4. oauthTokenRefresh: invalid_target
+	form = url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {"some-token"},
+		"client_id":     {"c3"},
+		"resource":      {"https://wrong.example.com/mcp"},
+	}.Encode()
+	rec = oauthRequest(t, s, "POST", "/oauth/token", []byte(form),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if rec.Code != 400 {
+		t.Fatalf("invalid_target expected 400, got %d", rec.Code)
+	}
+
+	events := readAuditEvents(t, s)
+	for _, want := range []struct{ event, code string }{
+		{"oauth_authorize", "csrf_expired"},
+		{"oauth_token", "unsupported_grant_type"},
+		{"oauth_token", "missing_refresh_token"},
+		{"oauth_token", "invalid_target"},
+	} {
+		if ev := findAuditEvent(events, want.event, want.code); ev == nil {
+			t.Fatalf("missing audit event %s/%s in %+v", want.event, want.code, events)
+		}
+	}
+}

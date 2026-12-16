@@ -221,6 +221,21 @@ func TestFunnelStatusErrorOnlyWithoutOutput(t *testing.T) {
 			t.Fatalf("text fallback not used: %+v", st)
 		}
 	})
+
+	t.Run("tailscale not found returns immediately without fallback", func(t *testing.T) {
+		var calls int32
+		runner := func(ctx context.Context, args ...string) (string, error) {
+			atomic.AddInt32(&calls, 1)
+			return "", errTailscaleNotFound
+		}
+		st, err := (&tailscaleFunnel{port: 8787, runFn: runner}).Status(context.Background())
+		if !errors.Is(err, errTailscaleNotFound) {
+			t.Fatalf("expected errTailscaleNotFound, got %v (status %+v)", err, st)
+		}
+		if got := atomic.LoadInt32(&calls); got != 1 {
+			t.Fatalf("expected 1 call without fallback when CLI is missing, got %d", got)
+		}
+	})
 }
 
 func TestFunnelStatusJSON(t *testing.T) {
@@ -250,6 +265,19 @@ func TestFunnelStatusJSON(t *testing.T) {
 			ok: true,
 		},
 		{
+			name: "non-web raw TCP entry is ignored",
+			port: 8787,
+			out:  `{"Web":{},"AllowFunnel":{"h:443":true}}`,
+			ok:   true,
+		},
+		{
+			name: "other service funnel on different port is ignored when port > 0",
+			port: 8787,
+			out: `{"Web":{"h:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3080"}}}},` +
+				`"AllowFunnel":{"h:443":true}}`,
+			ok: true,
+		},
+		{
 			name:      "funnel on 443 fronts this port",
 			port:      8787,
 			out:       `{"Web":{"h:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},` + `"AllowFunnel":{"h:443":true}}`,
@@ -268,6 +296,26 @@ func TestFunnelStatusJSON(t *testing.T) {
 			ok:        true,
 			enabled:   true,
 			publicURL: "https://h",
+		},
+		{
+			name: "deterministic tie-breaker prefers 443 over non-443",
+			port: 8787,
+			out: `{"Web":{"a.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}},` +
+				`"z.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},` +
+				`"AllowFunnel":{"a.ts.net:8443":true,"z.ts.net:443":true}}`,
+			ok:        true,
+			enabled:   true,
+			publicURL: "https://z.ts.net",
+		},
+		{
+			name: "deterministic tie-breaker orders equal-tier entries lexicographically",
+			port: 8787,
+			out: `{"Web":{"b.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}},` +
+				`"a.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}},` +
+				`"AllowFunnel":{"b.ts.net:8443":true,"a.ts.net:8443":true}}`,
+			ok:        true,
+			enabled:   true,
+			publicURL: "https://a.ts.net:8443",
 		},
 		{
 			name:      "non-443 port keeps its port",

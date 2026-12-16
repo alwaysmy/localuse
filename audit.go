@@ -31,9 +31,10 @@ type auditRecord struct {
 	OK         bool   `json:"ok"`
 	Duration   int64  `json:"duration_ms"`
 
-	// Credential is a short hash prefix of whatever the caller presented on an
-	// OAuth endpoint (client_id, code or token), so repeated attempts can be
-	// correlated without storing a usable secret. Never the value itself.
+	// Credential is a short hash prefix of an OAuth secret presented by the
+	// caller (authorization code or token, never client_id), so repeated
+	// attempts can be correlated without storing a usable secret. Never the
+	// value itself.
 	Credential string `json:"credential,omitempty"`
 
 	// Detail is non-secret diagnostic context for an OAuth decision, such as
@@ -168,7 +169,7 @@ func (s *server) writeAudit(rec auditRecord) {
 func (s *server) oauthAudit(event, clientID, detail, code string, ok bool) {
 	s.writeAudit(auditRecord{
 		Event:    event,
-		ClientID: clientID,
+		ClientID: truncate(clientID, 128),
 		Code:     code,
 		Detail:   truncate(detail, 200),
 		OK:       ok,
@@ -179,7 +180,7 @@ func (s *server) oauthAudit(event, clientID, detail, code string, ok bool) {
 // clear. It records a short hash prefix so two attempts presenting the same
 // value can be correlated without keeping anything usable.
 func (s *server) oauthAuditCredential(event, clientID, credential, code string, ok bool) {
-	rec := auditRecord{Event: event, ClientID: clientID, Code: code, OK: ok}
+	rec := auditRecord{Event: event, ClientID: truncate(clientID, 128), Code: code, OK: ok}
 	if credential != "" {
 		sum := hashToken(credential)
 		if len(sum) > 12 {

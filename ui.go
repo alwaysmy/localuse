@@ -20,6 +20,7 @@ type localUI struct {
 	tunnels    *tunnelManager
 	version    string
 	listenAddr string
+	tray       bool
 }
 
 func (u *localUI) register(mux *http.ServeMux) {
@@ -37,6 +38,7 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/profiles/save", u.handleProfileSave)
 	mux.HandleFunc("/ui/api/profiles/delete", u.handleProfileDelete)
 	mux.HandleFunc("/ui/api/settings", u.handleSettings)
+	mux.HandleFunc("/ui/api/autostart", u.handleAutostart)
 	mux.HandleFunc("/ui/api/endpoint", u.handleEndpoint)
 	mux.HandleFunc("/ui/api/key/rotate", u.handleRotateKey)
 	mux.HandleFunc("/ui/api/oauth/pairing", u.handleOAuthPairing)
@@ -87,6 +89,7 @@ type uiState struct {
 	EffectiveBlobURL   string           `json:"effective_blob_url"`
 	CardTools          []string         `json:"card_tools"`
 	OAuthEndpoint      string           `json:"oauth_endpoint"`
+	AutostartSupported bool             `json:"autostart_supported"`
 }
 
 type uiTool struct {
@@ -108,6 +111,12 @@ type jobSummary struct {
 
 func (u *localUI) state() uiState {
 	s := u.server
+	autostartOn := false
+	if autostartSupported() {
+		if on, err := getAutostartEnabled(); err == nil {
+			autostartOn = on
+		}
+	}
 	st := uiState{
 		Name:       serverName,
 		Version:    serverVersion,
@@ -120,6 +129,8 @@ func (u *localUI) state() uiState {
 			"redact_output":             s.settings == nil || s.settings.redactEnabled(),
 			"allow_external_paths":      s.settings != nil && s.settings.allowExternalPathsEnabled(),
 			"allow_agent_add_workspace": s.settings == nil || s.settings.allowAgentAddWorkspaceEnabled(),
+			"allow_legacy_url_key":      s.settings == nil || s.settings.allowLegacyURLKeyEnabled(),
+			"autostart":                 autostartOn,
 		},
 		PromptPresets:      s.settings.presetsList(),
 		CustomPrompt:       s.settings.getCustomPrompt(),
@@ -129,6 +140,7 @@ func (u *localUI) state() uiState {
 		EffectiveBlobURL:   s.blobBaseURL(),
 		CardTools:          s.settings.cardTools(),
 		OAuthEndpoint:      s.oauthBaseURL(nil) + "/mcp",
+		AutostartSupported: autostartSupported(),
 		Shell:              s.shell,
 		KeyMasked:          maskKey(s.currentKey()),
 	}
@@ -374,6 +386,8 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		RedactOutput           *bool            `json:"redact_output"`
 		AllowExternalPaths     *bool            `json:"allow_external_paths"`
 		AllowAgentAddWorkspace *bool            `json:"allow_agent_add_workspace"`
+		AllowLegacyURLKey      *bool            `json:"allow_legacy_url_key"`
+		Autostart              *bool            `json:"autostart"`
 		PromptPresets          *map[string]bool `json:"prompt_presets"`
 		CustomPrompt           *string          `json:"custom_prompt"`
 		Network                *networkConfig   `json:"network"`
@@ -425,6 +439,18 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.AllowLegacyURLKey != nil {
+		if err := u.server.settings.setAllowLegacyURLKey(*req.AllowLegacyURLKey); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	if req.Autostart != nil {
+		if err := setAutostartEnabled(*req.Autostart, u.listenAddr, u.server.currentRoots(), u.tray); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "state": u.state()})
+			return
+		}
+	}
 	if req.Network != nil {
 		if err := u.server.settings.setNetwork(*req.Network); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -438,6 +464,41 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, map[string]any{"ok": true, "state": u.state()})
+}
+
+func (u *localUI) handleAutostart(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		if !autostartSupported() {
+			writeJSON(w, map[string]any{"ok": true, "supported": false, "enabled": false})
+			return
+		}
+		enabled, err := getAutostartEnabled()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "supported": true, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "supported": true, "enabled": enabled})
+	case http.MethodPost:
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+			return
+		}
+		if err := setAutostartEnabled(req.Enabled, u.listenAddr, u.server.currentRoots(), u.tray); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "supported": autostartSupported(), "error": err.Error(), "state": u.state()})
+			return
+		}
+		enabled, _ := getAutostartEnabled()
+		writeJSON(w, map[string]any{"ok": true, "supported": autostartSupported(), "enabled": enabled, "state": u.state()})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (u *localUI) handleJobCancel(w http.ResponseWriter, r *http.Request) {
@@ -513,13 +574,22 @@ func (u *localUI) handleEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !guardUI(w, r) {
 		return
 	}
-	key := u.server.currentKey()
-	local := fmt.Sprintf("http://%s/mcp/%s", u.listenAddr, key)
+	legacyOn := u.server.settings == nil || u.server.settings.allowLegacyURLKeyEnabled()
+	local := ""
 	public := ""
-	if pub := u.server.publicBaseURL(); pub != "" {
-		public = pub + "/mcp/" + key
+	if legacyOn {
+		key := u.server.currentKey()
+		local = fmt.Sprintf("http://%s/mcp/%s", u.listenAddr, key)
+		if pub := u.server.publicBaseURL(); pub != "" {
+			public = pub + "/mcp/" + key
+		}
 	}
-	writeJSON(w, map[string]any{"local": local, "public": public})
+	writeJSON(w, map[string]any{
+		"local":                local,
+		"public":               public,
+		"oauth":                u.server.oauthBaseURL(nil) + "/mcp",
+		"allow_legacy_url_key": legacyOn,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

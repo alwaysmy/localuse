@@ -141,6 +141,10 @@ type runtimeSettings struct {
 	// allowAgentAddWorkspace lets the model register new workspaces via
 	// workspace_info(add_path=..., add_name=...). On by default.
 	allowAgentAddWorkspace atomic.Bool
+
+	// allowLegacyURLKey permits legacy /mcp/<key> URL-key authentication
+	// alongside OAuth 2.1 Bearer auth on /mcp. On by default for compatibility.
+	allowLegacyURLKey atomic.Bool
 }
 
 // cardWildcard turns every destructive tool's card on.
@@ -159,6 +163,7 @@ func newRuntimeSettings(file string) *runtimeSettings {
 		file:    file,
 	}
 	rs.allowAgentAddWorkspace.Store(true)
+	rs.allowLegacyURLKey.Store(true)
 	return rs
 }
 
@@ -168,6 +173,7 @@ type settingsDocument struct {
 	RedactOutput           *bool           `json:"redact_output,omitempty"`
 	AllowExternalPaths     *bool           `json:"allow_external_paths,omitempty"`
 	AllowAgentAddWorkspace *bool           `json:"allow_agent_add_workspace,omitempty"`
+	AllowLegacyURLKey      *bool           `json:"allow_legacy_url_key,omitempty"`
 	PromptPresets          map[string]bool `json:"prompt_presets,omitempty"`
 	CustomPrompt           string          `json:"custom_prompt,omitempty"`
 	Network                *networkConfig  `json:"network,omitempty"`
@@ -224,6 +230,9 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 	if doc.AllowAgentAddWorkspace != nil {
 		rs.allowAgentAddWorkspace.Store(*doc.AllowAgentAddWorkspace)
 	}
+	if doc.AllowLegacyURLKey != nil {
+		rs.allowLegacyURLKey.Store(*doc.AllowLegacyURLKey)
+	}
 	if doc.Network != nil {
 		rs.network = normalizeNetworkConfig(*doc.Network)
 	}
@@ -262,6 +271,7 @@ func (rs *runtimeSettings) save() error {
 		RedactOutput:           boolPtr(rs.redactOutput.Load()),
 		AllowExternalPaths:     boolPtr(rs.allowExternalPaths.Load()),
 		AllowAgentAddWorkspace: boolPtr(rs.allowAgentAddWorkspace.Load()),
+		AllowLegacyURLKey:      boolPtr(rs.allowLegacyURLKey.Load()),
 		PromptPresets:          presetsCopy,
 		CustomPrompt:           custom,
 		Network:                &netCfg,
@@ -314,6 +324,25 @@ func (rs *runtimeSettings) setAllowAgentAddWorkspace(on bool) error {
 	prev := rs.allowAgentAddWorkspace.Swap(on)
 	if err := rs.save(); err != nil {
 		rs.allowAgentAddWorkspace.Store(prev)
+		return err
+	}
+	return nil
+}
+
+func (rs *runtimeSettings) allowLegacyURLKeyEnabled() bool {
+	if rs == nil {
+		return true
+	}
+	return rs.allowLegacyURLKey.Load()
+}
+
+func (rs *runtimeSettings) setAllowLegacyURLKey(on bool) error {
+	if rs == nil {
+		return nil
+	}
+	prev := rs.allowLegacyURLKey.Swap(on)
+	if err := rs.save(); err != nil {
+		rs.allowLegacyURLKey.Store(prev)
 		return err
 	}
 	return nil

@@ -466,7 +466,7 @@ const uiPageHTML = `<!doctype html>
               </div>
               <div class="row">
                 <button class="btn btn-sm" id="btn-oauth-regenerate">重新生成配对码</button>
-                <button class="btn btn-ghost btn-sm" id="btn-oauth-copy-endpoint">复制 OAuth MCP 地址</button>
+                <button class="btn btn-sm" id="btn-oauth-copy-endpoint">复制 OAuth MCP 地址</button>
               </div>
             </div>
             <div class="row" style="justify-content:space-between">
@@ -487,15 +487,41 @@ const uiPageHTML = `<!doctype html>
         </section>
 
         <section class="card">
-          <div class="card-h"><h2>访问密钥</h2><span class="muted">.runtime/secret.key</span></div>
-          <div class="card-b">
-            <div class="row" style="justify-content:space-between">
+          <div class="card-h"><h2>访问密钥</h2><span class="toast" id="legacy-key-msg"></span><span class="muted">.runtime/secret.key</span></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:14px">
+            <label class="switch">
+              <input type="checkbox" id="opt-allow-legacy-key">
+              <span class="track"></span>
+              <span class="switch-text">
+                <span class="switch-title">允许旧 URL 密钥接入（/mcp/&lt;key&gt;）</span>
+                <span class="switch-desc">关闭后 /mcp/&lt;key&gt; 直接返回 404，仅允许 OAuth 接入（/mcp、/.well-known/*、/oauth/*、/blob/* 不受影响）。</span>
+              </span>
+            </label>
+            <div class="muted" id="legacy-key-disabled-note" style="display:none;padding:8px 10px;border-radius:8px;background:var(--well);border:1px solid var(--line)">已关闭旧 URL 密钥接入，当前仅允许通过 OAuth 2.1（/mcp）接入。</div>
+            <div class="row" id="legacy-key-area" style="justify-content:space-between">
               <div>
                 <code id="key-masked">—</code>
-                <div class="muted" style="margin-top:4px">重置密钥后，所有已连接的客户端需要重新粘贴新的 MCP 地址。</div>
+                <div class="muted" style="margin-top:4px">重置密钥后，所有已连接的旧密钥客户端需要重新粘贴新的密钥地址。</div>
               </div>
-              <button class="btn btn-danger btn-sm" id="btn-rotate">重置密钥</button>
+              <div class="row">
+                <button class="btn btn-sm" id="btn-copy-legacy-endpoint">复制密钥地址</button>
+                <button class="btn btn-danger btn-sm" id="btn-rotate">重置密钥</button>
+              </div>
             </div>
+          </div>
+        </section>
+
+        <section class="card" id="card-autostart">
+          <div class="card-h"><h2>系统启动</h2><span class="toast" id="autostart-msg"></span></div>
+          <div class="card-b">
+            <label class="switch">
+              <input type="checkbox" id="opt-autostart">
+              <span class="track"></span>
+              <span class="switch-text">
+                <span class="switch-title">Windows 开机自启动</span>
+                <span class="switch-desc">写入当前用户注册表 HKCU\Software\Microsoft\Windows\CurrentVersion\Run（无需管理员权限），沿用当前程序路径与 --listen / --root / --tray 参数。</span>
+              </span>
+            </label>
           </div>
         </section>
       </section>
@@ -799,6 +825,26 @@ function render(s) {
     if ($('opt-allow-agent-add-ws')) {
       $('opt-allow-agent-add-ws').checked = s.settings.allow_agent_add_workspace !== false;
     }
+    var legacyOn = s.settings.allow_legacy_url_key !== false;
+    if ($('opt-allow-legacy-key')) {
+      $('opt-allow-legacy-key').checked = legacyOn;
+    }
+    if ($('legacy-key-area')) {
+      $('legacy-key-area').style.opacity = legacyOn ? '' : '0.45';
+      $('legacy-key-area').style.pointerEvents = legacyOn ? '' : 'none';
+    }
+    if ($('legacy-key-disabled-note')) {
+      $('legacy-key-disabled-note').style.display = legacyOn ? 'none' : '';
+    }
+    if ($('btn-copy-legacy-endpoint')) {
+      $('btn-copy-legacy-endpoint').style.display = legacyOn ? '' : 'none';
+    }
+    if ($('opt-autostart')) {
+      $('opt-autostart').checked = !!s.settings.autostart;
+    }
+  }
+  if ($('card-autostart')) {
+    $('card-autostart').style.display = (s.autostart_supported === false) ? 'none' : '';
   }
   renderPromptPresets(s.prompt_presets || []);
   var cpEl = $('opt-custom-prompt');
@@ -1256,6 +1302,20 @@ function refresh() {
 }
 
 function copyEndpoint() {
+  var url = (lastState && lastState.oauth_endpoint) || ($('oauth-endpoint') && $('oauth-endpoint').textContent) || '';
+  if (!url || url === '—') { return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(function () {
+      var b = $('btn-copy');
+      b.textContent = '已复制';
+      setTimeout(function () { b.textContent = '复制 MCP 地址'; }, 1500);
+    });
+  } else {
+    prompt('MCP URL:', url);
+  }
+}
+
+function copyLegacyEndpoint() {
   fetch('/ui/api/endpoint')
     .then(function (r) { return r.json(); })
     .then(function (ep) {
@@ -1263,18 +1323,21 @@ function copyEndpoint() {
       if (!url) { return; }
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(url).then(function () {
-          var b = $('btn-copy');
-          b.textContent = '已复制';
-          setTimeout(function () { b.textContent = '复制 MCP 地址'; }, 1500);
+          var b = $('btn-copy-legacy-endpoint');
+          if (b) {
+            b.textContent = '已复制';
+            setTimeout(function () { b.textContent = '复制密钥地址'; }, 1500);
+          }
         });
       } else {
-        prompt('MCP URL:', url);
+        prompt('Legacy MCP URL:', url);
       }
-    });
+    })
+    .catch(function () {});
 }
 
 function rotateKey() {
-  if (!confirm('确认重置密钥？重置后现有客户端会立即断连，需要重新配置 MCP 地址。')) { return; }
+  if (!confirm('确认重置密钥？重置后使用旧 URL 密钥接入的客户端会立即断连，需要重新粘贴新的密钥地址（OAuth 客户端不受影响）。')) { return; }
   fetch('/ui/api/key/rotate', { method: 'POST', headers: UI_HEADERS })
     .then(function (r) { return r.json(); })
     .then(function (res) { if (res.state) { render(res.state); } });
@@ -1407,9 +1470,34 @@ $('funnel-toggle').onchange = function () {
     .finally(function () { $('funnel-toggle').disabled = false; });
 };
 $('btn-copy').onclick = copyEndpoint;
+if ($('btn-copy-legacy-endpoint')) { $('btn-copy-legacy-endpoint').onclick = copyLegacyEndpoint; }
 $('btn-rotate').onclick = rotateKey;
 $('btn-oauth-regenerate').onclick = regenerateOAuthPairing;
 $('btn-oauth-copy-endpoint').onclick = copyOAuthEndpoint;
+if ($('opt-allow-legacy-key')) {
+  $('opt-allow-legacy-key').onchange = function () {
+    postSettings({ allow_legacy_url_key: $('opt-allow-legacy-key').checked }, 'legacy-key-msg', '已更新并立即生效');
+  };
+}
+if ($('opt-autostart')) {
+  $('opt-autostart').onchange = function () {
+    var el = $('opt-autostart');
+    var want = el.checked;
+    el.disabled = true;
+    fetch('/ui/api/autostart', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ enabled: want }) })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.ok) {
+          toast('autostart-msg', want ? '已开启开机自启动' : '已关闭开机自启动', true);
+        } else {
+          toast('autostart-msg', res.error || '设置失败', false);
+        }
+        if (res.state) { render(res.state); }
+      })
+      .catch(function () { el.checked = !want; toast('autostart-msg', '请求失败', false); })
+      .finally(function () { el.disabled = false; });
+  };
+}
 $('btn-theme').onclick = cycleTheme;
 $('btn-magpie-refresh').onclick = function () { loadMagpieModels(true); };
 $('btn-profile-new').onclick = function () { openProfileModal(null); };

@@ -268,9 +268,9 @@ func main() {
 	if provider, perr := NewTunnelProvider(cfg.tunnelKind, listenPort(cfg.listen)); perr != nil {
 		log.Fatalf("tunnel: %v", perr)
 	} else if provider != nil {
-		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion, listenAddr: cfg.listen}
+		s.ui = &localUI{server: s, tunnels: newTunnelManager(provider, listenPort(cfg.listen)), version: serverVersion, listenAddr: cfg.listen, tray: cfg.tray}
 	} else {
-		s.ui = &localUI{server: s, version: serverVersion, listenAddr: cfg.listen}
+		s.ui = &localUI{server: s, version: serverVersion, listenAddr: cfg.listen, tray: cfg.tray}
 	}
 
 	handler := s.routes()
@@ -568,17 +568,25 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	clientID := ""
 	authorized := false
 	isBearerPath := path == "/mcp" || path == "/mcp/"
+	legacyDisabled := false
 	if isBearerPath {
 		if id, ok := s.authenticateMCPBearer(bearerToken(r)); ok {
 			clientID, authorized = id, true
 		}
 	} else if strings.HasPrefix(path, "/mcp/") {
-		if id, ok := s.authenticateMCP(strings.TrimPrefix(path, "/mcp/")); ok {
-			clientID, authorized = id, true
+		if s.settings == nil || s.settings.allowLegacyURLKeyEnabled() {
+			if id, ok := s.authenticateMCP(strings.TrimPrefix(path, "/mcp/")); ok {
+				clientID, authorized = id, true
+			}
+		} else {
+			legacyDisabled = true
 		}
 	}
 	if !authorized {
 		if !isBearerPath {
+			if legacyDisabled {
+				s.auditRequest(withRequestTrace(r.Context()), auditRecord{Event: "mcp_rejected", Code: "legacy_url_key_disabled"})
+			}
 			// Preserve the historical behavior for URL-key clients: an
 			// unknown key looks like a missing endpoint.
 			http.NotFound(w, r)
