@@ -675,10 +675,11 @@ func handleShell(ctx context.Context, s *server, args json.RawMessage) (toolOutp
 		Cwd         string `json:"cwd"`
 		Command     string `json:"command"`
 		Shell       string `json:"shell"`
-		Profile     string `json:"profile"`
-		Prompt      string `json:"prompt"`
-		Model       string `json:"model"`
-		Background  bool   `json:"background"`
+		Profile         string `json:"profile"`
+		Prompt          string `json:"prompt"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoning_effort"`
+		Background      bool   `json:"background"`
 		WaitMS      *int   `json:"wait_ms"`
 		TimeoutMS   int    `json:"timeout_ms"`
 		Interactive bool   `json:"interactive"`
@@ -748,7 +749,7 @@ func handleShell(ctx context.Context, s *server, args json.RawMessage) (toolOutp
 		if !prof.isEnabled() {
 			return toolOutput{}, errf("profile_disabled", "profile %q is disabled in the console", profileName)
 		}
-		argv, argvErr := prof.BuildArgvWithModel(a.Prompt, strings.TrimSpace(a.Model))
+		argv, argvErr := prof.BuildArgvWithOptions(a.Prompt, strings.TrimSpace(a.Model), strings.TrimSpace(a.ReasoningEffort))
 		if argvErr != nil {
 			return toolOutput{}, errf("invalid_profile", "profile %q: %v", profileName, argvErr)
 		}

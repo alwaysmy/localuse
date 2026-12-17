@@ -17,13 +17,14 @@ import (
 
 // profile describes one local CLI agent backend configuration.
 type profile struct {
-	Name        string   `json:"name"`
-	Backend     string   `json:"backend"`
-	Model       string   `json:"model"`
-	Description string   `json:"description"`
-	Tags        []string `json:"tags"`
-	Command     []string `json:"command"` // argv template; {model} and {prompt} are substituted
-	Enabled     *bool    `json:"enabled,omitempty"`
+	Name            string   `json:"name"`
+	Backend         string   `json:"backend"`
+	Model           string   `json:"model"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	Description     string   `json:"description"`
+	Tags            []string `json:"tags"`
+	Command         []string `json:"command"` // argv template; {model}, {reasoning_effort}, {dsh_model_patch}, and {prompt} are substituted
+	Enabled         *bool    `json:"enabled,omitempty"`
 }
 
 func (p *profile) isEnabled() bool {
@@ -151,6 +152,16 @@ func (ps *profileStore) saveLocked() error {
 	return nil
 }
 
+func normalizeReasoningEffort(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto":
+		return v, nil
+	default:
+		return "", fmt.Errorf("invalid reasoning_effort %q (allowed: off, minimal, low, medium, high, xhigh, max, auto)", raw)
+	}
+}
+
 func validateProfile(p *profile) error {
 	if strings.TrimSpace(p.Name) == "" {
 		return fmt.Errorf("name is required")
@@ -161,8 +172,18 @@ func validateProfile(p *profile) error {
 	if len(p.Command) == 0 {
 		return fmt.Errorf("command must not be empty")
 	}
+	eff, err := normalizeReasoningEffort(p.ReasoningEffort)
+	if err != nil {
+		return err
+	}
+	p.ReasoningEffort = eff
 	// Check for unknown placeholders in the command template.
-	allowed := map[string]bool{"{model}": true, "{prompt}": true, "{dsh_model_patch}": true}
+	allowed := map[string]bool{
+		"{model}":            true,
+		"{prompt}":           true,
+		"{dsh_model_patch}":  true,
+		"{reasoning_effort}": true,
+	}
 	for _, arg := range p.Command {
 		for _, ph := range extractPlaceholders(arg) {
 			if !allowed[ph] {
@@ -174,12 +195,22 @@ func validateProfile(p *profile) error {
 }
 
 // writeDSHModelPatch writes a deterministic cordis patch file in os.TempDir()
-// that overrides dsh's agent-default-model to the requested Magpie model ID.
-func writeDSHModelPatch(model string) (string, error) {
-	sum := sha256.Sum256([]byte(model))
+// that overrides dsh's agent-default-model to the requested Magpie model ID
+// (and optional reasoningEffort).
+func writeDSHModelPatch(model, reasoningEffort string) (string, error) {
+	key := model
+	if reasoningEffort != "" {
+		key = model + "\x00" + reasoningEffort
+	}
+	sum := sha256.Sum256([]byte(key))
 	name := "localuse-dsh-model-" + hex.EncodeToString(sum[:8]) + ".yml"
 	path := filepath.Join(os.TempDir(), name)
-	body := fmt.Sprintf("- id: agent-default-model\n  config:\n    provider: magpie\n    model: %s\n", strconv.Quote(model))
+	var b strings.Builder
+	fmt.Fprintf(&b, "- id: agent-default-model\n  config:\n    provider: magpie\n    model: %s\n", strconv.Quote(model))
+	if reasoningEffort != "" {
+		fmt.Fprintf(&b, "    reasoningEffort: %s\n", strconv.Quote(reasoningEffort))
+	}
+	body := b.String()
 	if existing, err := os.ReadFile(path); err == nil && string(existing) == body {
 		return path, nil
 	}
@@ -205,13 +236,20 @@ func extractPlaceholders(s string) []string {
 
 // BuildArgv substitutes {model} (using p.Model) and {prompt} in the command template.
 func (p *profile) BuildArgv(prompt string) ([]string, error) {
-	return p.BuildArgvWithModel(prompt, "")
+	return p.BuildArgvWithOptions(prompt, "", "")
 }
 
 // BuildArgvWithModel substitutes {model} (using modelOverride when non-empty,
-// otherwise p.Model) and {prompt} in the command template. If {prompt} is
-// absent, the prompt is appended as the last argument.
+// otherwise p.Model) and {prompt} in the command template.
 func (p *profile) BuildArgvWithModel(prompt, modelOverride string) ([]string, error) {
+	return p.BuildArgvWithOptions(prompt, modelOverride, "")
+}
+
+// BuildArgvWithOptions substitutes {model}, {reasoning_effort},
+// {dsh_model_patch}, and {prompt} in the command template, and applies
+// backend-specific reasoning effort flags when an effective reasoning effort is
+// configured (via effortOverride or p.ReasoningEffort).
+func (p *profile) BuildArgvWithOptions(prompt, modelOverride, effortOverride string) ([]string, error) {
 	// Windows .cmd/.ps1 shims (such as pi.cmd / pi.ps1) truncate command-line
 	// arguments at raw CR/LF bytes. Collapse newlines so multi-line prompts
 	// reach the backend intact.
@@ -224,31 +262,99 @@ func (p *profile) BuildArgvWithModel(prompt, modelOverride string) ([]string, er
 	if effModel == "" {
 		effModel = p.Model
 	}
-	argv := make([]string, 0, len(p.Command)+1)
+	effEffort := p.ReasoningEffort
+	if strings.TrimSpace(effortOverride) != "" {
+		var err error
+		effEffort, err = normalizeReasoningEffort(effortOverride)
+		if err != nil {
+			return nil, err
+		}
+	} else if effEffort != "" {
+		var err error
+		effEffort, err = normalizeReasoningEffort(effEffort)
+		if err != nil {
+			return nil, err
+		}
+	}
+	argv := make([]string, 0, len(p.Command)+2)
 	hasPrompt := false
+	promptIdx := -1
+	usedEffortPlaceholder := false
 	var dshPatchPath string
 	for _, arg := range p.Command {
 		sub := strings.ReplaceAll(arg, "{model}", effModel)
+		if strings.Contains(sub, "{reasoning_effort}") {
+			sub = strings.ReplaceAll(sub, "{reasoning_effort}", effEffort)
+			usedEffortPlaceholder = true
+		}
 		if strings.Contains(sub, "{dsh_model_patch}") {
 			if dshPatchPath == "" {
 				var err error
-				dshPatchPath, err = writeDSHModelPatch(effModel)
+				dshPatchPath, err = writeDSHModelPatch(effModel, effEffort)
 				if err != nil {
 					return nil, err
 				}
 			}
 			sub = strings.ReplaceAll(sub, "{dsh_model_patch}", dshPatchPath)
+			usedEffortPlaceholder = true
 		}
 		if strings.Contains(sub, "{prompt}") {
 			sub = strings.ReplaceAll(sub, "{prompt}", prompt)
 			hasPrompt = true
+			if promptIdx < 0 {
+				promptIdx = len(argv)
+			}
 		}
 		argv = append(argv, sub)
 	}
 	if !hasPrompt {
+		promptIdx = len(argv)
 		argv = append(argv, prompt)
 	}
+	if effEffort != "" && !usedEffortPlaceholder {
+		argv = applyBackendReasoningEffort(p.Backend, argv, effEffort, promptIdx)
+	}
 	return argv, nil
+}
+
+func applyBackendReasoningEffort(backend string, argv []string, effort string, promptIdx int) []string {
+	insertAt := promptIdx
+	if insertAt < 0 || insertAt > len(argv) {
+		insertAt = len(argv)
+	}
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "omp", "pi":
+		for i := 0; i < len(argv); i++ {
+			if strings.HasPrefix(argv[i], "--thinking=") {
+				argv[i] = "--thinking=" + effort
+				return argv
+			}
+			if argv[i] == "--thinking" && i+1 < len(argv) {
+				argv[i+1] = effort
+				return argv
+			}
+		}
+		flag := "--thinking=" + effort
+		out := make([]string, 0, len(argv)+1)
+		out = append(out, argv[:insertAt]...)
+		out = append(out, flag)
+		out = append(out, argv[insertAt:]...)
+		return out
+	case "codex":
+		for i := 0; i < len(argv)-1; i++ {
+			if (argv[i] == "-c" || argv[i] == "--config") && strings.HasPrefix(argv[i+1], "model_reasoning_effort=") {
+				argv[i+1] = "model_reasoning_effort=" + effort
+				return argv
+			}
+		}
+		out := make([]string, 0, len(argv)+2)
+		out = append(out, argv[:insertAt]...)
+		out = append(out, "-c", "model_reasoning_effort="+effort)
+		out = append(out, argv[insertAt:]...)
+		return out
+	default:
+		return argv
+	}
 }
 
 // profileByName looks up a profile by name. Returns nil if not found.

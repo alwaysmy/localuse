@@ -51,14 +51,15 @@ func (u *localUI) register(mux *http.ServeMux) {
 }
 
 type uiProfile struct {
-	Name        string   `json:"name"`
-	Backend     string   `json:"backend"`
-	Model       string   `json:"model"`
-	Description string   `json:"description"`
-	Tags        []string `json:"tags"`
-	Command     []string `json:"command"`
-	Enabled     bool     `json:"enabled"`
-	Available   bool     `json:"available"`
+	Name            string   `json:"name"`
+	Backend         string   `json:"backend"`
+	Model           string   `json:"model"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	Description     string   `json:"description"`
+	Tags            []string `json:"tags"`
+	Command         []string `json:"command"`
+	Enabled         bool     `json:"enabled"`
+	Available       bool     `json:"available"`
 }
 
 type uiMagpieSummary struct {
@@ -189,14 +190,15 @@ func (u *localUI) state() uiState {
 	for _, p := range s.profileList() {
 		st.Profiles = append(st.Profiles, p.Name)
 		st.ProfileDetails = append(st.ProfileDetails, uiProfile{
-			Name:        p.Name,
-			Backend:     p.Backend,
-			Model:       p.Model,
-			Description: p.Description,
-			Tags:        p.Tags,
-			Command:     p.Command,
-			Enabled:     p.isEnabled(),
-			Available:   backendAvailable(p),
+			Name:            p.Name,
+			Backend:         p.Backend,
+			Model:           p.Model,
+			ReasoningEffort: p.ReasoningEffort,
+			Description:     p.Description,
+			Tags:            p.Tags,
+			Command:         p.Command,
+			Enabled:         p.isEnabled(),
+			Available:       backendAvailable(p),
 		})
 	}
 	if mp := s.currentMagpie(); mp != nil {
@@ -709,22 +711,27 @@ func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        string   `json:"name"`
-		Backend     string   `json:"backend"`
-		Model       string   `json:"model"`
-		Description *string  `json:"description"`
-		Tags        []string `json:"tags"`
-		Command     []string `json:"command"`
-		Enabled     *bool    `json:"enabled"`
+		Name            string   `json:"name"`
+		Backend         string   `json:"backend"`
+		Model           string   `json:"model"`
+		ReasoningEffort *string  `json:"reasoning_effort"`
+		Description     *string  `json:"description"`
+		Tags            []string `json:"tags"`
+		Command         []string `json:"command"`
+		Enabled         *bool    `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
 		return
 	}
-	// Preserve existing command/tags/description when only toggling enabled or changing default model.
+	// Preserve existing command/tags/description/reasoning_effort when only toggling enabled or changing default model.
 	desc := ""
 	if req.Description != nil {
 		desc = strings.TrimSpace(*req.Description)
+	}
+	effort := ""
+	if req.ReasoningEffort != nil {
+		effort = strings.TrimSpace(*req.ReasoningEffort)
 	}
 	if existing, ok := u.server.profileByName(strings.TrimSpace(req.Name)); ok {
 		if strings.TrimSpace(req.Backend) == "" {
@@ -742,19 +749,23 @@ func (u *localUI) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		if req.Model == "" {
 			req.Model = existing.Model
 		}
+		if req.ReasoningEffort == nil {
+			effort = existing.ReasoningEffort
+		}
 		if req.Enabled == nil {
 			en := existing.isEnabled()
 			req.Enabled = &en
 		}
 	}
 	p := profile{
-		Name:        req.Name,
-		Backend:     req.Backend,
-		Model:       req.Model,
-		Description: desc,
-		Tags:        req.Tags,
-		Command:     req.Command,
-		Enabled:     req.Enabled,
+		Name:            req.Name,
+		Backend:         req.Backend,
+		Model:           req.Model,
+		ReasoningEffort: effort,
+		Description:     desc,
+		Tags:            req.Tags,
+		Command:         req.Command,
+		Enabled:         req.Enabled,
 	}
 	if err := u.server.profiles.upsert(p); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})

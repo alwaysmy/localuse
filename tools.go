@@ -281,9 +281,10 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 				"workspace":   str("Name of a configured workspace; required when multiple workspaces exist unless cwd is an absolute path inside one"),
 				"cwd":         str("Working directory, relative to the workspace root or absolute inside it"),
 				"command":     str("Command text, interpreted by the server-configured shell. Mutually exclusive with profile."),
-				"profile":     str("Name of a configured agent profile (see list_models). Mutually exclusive with command. When set, prompt is required."),
-				"prompt":      str("Prompt text for a profile-based job. Required when profile is set."),
-				"model":       str("Optional model ID override (any Magpie model ID from list_models) for a profile-based job; omit to use the profile's default model."),
+				"profile":          str("Name of a configured agent profile (see list_models). Mutually exclusive with command. When set, prompt is required."),
+				"prompt":           str("Prompt text for a profile-based job. Required when profile is set."),
+				"model":            str("Optional model ID override (any Magpie model ID from list_models) for a profile-based job; omit to use the profile's default model."),
+				"reasoning_effort": str("Optional reasoning/thinking effort override for a profile-based job (off, minimal, low, medium, high, xhigh, max, auto); omit to use the profile's default."),
 				"background":  boolean("Return job_id immediately without waiting (default false for command; profile runs in background by default)", false),
 				"wait_ms":     integer("How long to wait before returning a job_id (default 15000 for command, 0 for profile; max 300000)", 15000),
 				"timeout_ms":  integer("Wall-clock lifetime limit in milliseconds (default 1800000, max 3600000)", 1800000),
@@ -862,13 +863,14 @@ func handleListModels(ctx context.Context, s *server, args json.RawMessage) (too
 
 	profiles := s.profileList()
 	type profileInfo struct {
-		Name        string   `json:"name"`
-		Backend     string   `json:"backend"`
-		Model       string   `json:"model"`
-		Description string   `json:"description"`
-		Tags        []string `json:"tags"`
-		Available   bool     `json:"available"`
-		Enabled     bool     `json:"enabled"`
+		Name            string   `json:"name"`
+		Backend         string   `json:"backend"`
+		Model           string   `json:"model"`
+		ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+		Description     string   `json:"description"`
+		Tags            []string `json:"tags"`
+		Available       bool     `json:"available"`
+		Enabled         bool     `json:"enabled"`
 	}
 	type magpieSummary struct {
 		URL       string        `json:"url,omitempty"`
@@ -884,17 +886,18 @@ func handleListModels(ctx context.Context, s *server, args json.RawMessage) (too
 		Notes    string         `json:"notes"`
 	}{
 		Profiles: make([]profileInfo, 0, len(profiles)),
-		Notes:    "Use shell with profile=<name> and prompt=<text> to run an agent with its default model, or pass model=<magpie_model_id> to override the model dynamically. Pass query=<keyword> to list_models to search all Magpie models.",
+		Notes:    "Use shell with profile=<name> and prompt=<text> to run an agent with its default model, optionally passing model=<magpie_model_id> and/or reasoning_effort=<off|minimal|low|medium|high|xhigh|max|auto> to override dynamically. Pass query=<keyword> to list_models to search all Magpie models.",
 	}
 	for _, p := range profiles {
 		out.Profiles = append(out.Profiles, profileInfo{
-			Name:        p.Name,
-			Backend:     p.Backend,
-			Model:       p.Model,
-			Description: p.Description,
-			Tags:        p.Tags,
-			Available:   backendAvailable(p),
-			Enabled:     p.isEnabled(),
+			Name:            p.Name,
+			Backend:         p.Backend,
+			Model:           p.Model,
+			ReasoningEffort: p.ReasoningEffort,
+			Description:     p.Description,
+			Tags:            p.Tags,
+			Available:       backendAvailable(p),
+			Enabled:         p.isEnabled(),
 		})
 	}
 	if mp := s.currentMagpie(); mp != nil {

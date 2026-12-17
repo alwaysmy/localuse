@@ -682,12 +682,28 @@ const uiPageHTML = `<!doctype html>
           <input type="text" id="pm-backend" placeholder="omp / codex / pi / opencode">
         </div>
       </div>
-      <div class="field">
-        <label for="pm-model">默认模型 ID</label>
-        <input type="text" id="pm-model" placeholder="例如 gpt-6.3-astra 或 office/group/qwen4-35b-a3b" style="font-family:var(--mono)">
+      <div class="row">
+        <div class="field" style="flex:1">
+          <label for="pm-model">默认模型 ID</label>
+          <input type="text" id="pm-model" placeholder="例如 gpt-6.3-astra 或 office/group/qwen4-35b-a3b" style="font-family:var(--mono)">
+        </div>
+        <div class="field" style="width:160px">
+          <label for="pm-effort">默认思考强度</label>
+          <select id="pm-effort" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)">
+            <option value="">默认（不指定）</option>
+            <option value="off">off</option>
+            <option value="minimal">minimal</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+            <option value="auto">auto</option>
+          </select>
+        </div>
       </div>
       <div class="field">
-        <label for="pm-command">命令模板（每行一个参数，支持 {model} 和 {prompt}）</label>
+        <label for="pm-command">命令模板（每行一个参数，支持 {model}、{prompt}、{dsh_model_patch}、{reasoning_effort}）</label>
         <textarea id="pm-command" rows="5" placeholder="codex&#10;exec&#10;--ephemeral&#10;--full-auto&#10;-m&#10;{model}&#10;-c&#10;model_reasoning_effort=low&#10;{prompt}"></textarea>
       </div>
       <div class="field">
@@ -1005,6 +1021,9 @@ function renderAgents(list) {
     var titleLine = el('div', null, 'agent-title-line');
     titleLine.appendChild(el('span', p.name, 'agent-name'));
     titleLine.appendChild(el('span', p.backend, 'agent-backend'));
+    if (p.reasoning_effort) {
+      titleLine.appendChild(el('span', 'effort:' + p.reasoning_effort, 'agent-backend'));
+    }
     meta.appendChild(titleLine);
 
     var sub = el('div', null, 'agent-sub');
@@ -1130,6 +1149,7 @@ function openProfileModal(p) {
   $('pm-name').disabled = !!p;
   $('pm-backend').value = p ? p.backend : 'omp';
   $('pm-model').value = p ? p.model : '';
+  if ($('pm-effort')) { $('pm-effort').value = p && p.reasoning_effort ? p.reasoning_effort : ''; }
   $('pm-command').value = p ? (p.command || []).join('\n') : 'omp\n-p\n--mode\ntext\n--provider\nmagpie\n--model\n{model}\n{prompt}';
   $('pm-tags').value = p ? (p.tags || []).join(', ') : 'coding';
   $('pm-desc').value = p ? (p.description || '') : '';
@@ -1673,6 +1693,7 @@ $('pm-save').onclick = function () {
     name: $('pm-name').value.trim(),
     backend: $('pm-backend').value.trim(),
     model: $('pm-model').value.trim(),
+    reasoning_effort: $('pm-effort') ? $('pm-effort').value : '',
     command: cmd,
     tags: tags,
     description: $('pm-desc').value.trim()
