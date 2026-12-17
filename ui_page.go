@@ -495,10 +495,22 @@ const uiPageHTML = `<!doctype html>
               </div>
               <div class="muted" style="max-width:340px;text-align:right">支持 RFC 7591 动态注册、PKCE S256、6 位配对码授权与刷新令牌轮换。</div>
             </div>
+            <div class="row" style="justify-content:space-between;align-items:center;padding:8px 12px;border-radius:8px;background:var(--well);border:1px solid var(--line)">
+              <div>
+                <div style="font-weight:500">新授权默认有效期（刷新令牌）</div>
+                <div class="muted">控制新配对客户端的刷新令牌闲置到期时间；access_token 仍为 1 小时并由客户端自动静默刷新。已有授权可在下表单独调整。</div>
+              </div>
+              <select id="oauth-default-grant-ttl" style="padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)">
+                <option value="0">无限（永不过期）</option>
+                <option value="30">30 天</option>
+                <option value="7">7 天</option>
+                <option value="1">1 天</option>
+              </select>
+            </div>
             <div>
               <div class="muted" style="margin-bottom:6px">已授权的 OAuth 客户端 / 授权</div>
               <table class="tbl" id="oauth-grants">
-                <thead><tr><th>客户端</th><th>授权时间</th><th>最近使用</th><th>刷新令牌到期</th><th class="col-actions"></th></tr></thead>
+                <thead><tr><th>客户端</th><th>授权时间</th><th>最近使用</th><th>有效期</th><th>刷新令牌到期</th><th class="col-actions"></th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -882,6 +894,10 @@ function render(s) {
     var reqWin = s.settings.require_pairing_window !== false;
     if ($('opt-require-pairing-window')) {
       $('opt-require-pairing-window').checked = reqWin;
+    }
+    if ($('oauth-default-grant-ttl')) {
+      var defTTL = typeof s.settings.oauth_default_grant_ttl_days === 'number' ? s.settings.oauth_default_grant_ttl_days : 0;
+      $('oauth-default-grant-ttl').value = String(defTTL);
     }
     var wb = $('oauth-window-badge');
     var pw = s.pairing_window || {};
@@ -1450,17 +1466,56 @@ function renderOAuthGrants(list) {
   if (!list || !list.length) {
     var tr = el('tr');
     var td = el('td', '暂无已授权的 OAuth 客户端', 'muted');
-    td.colSpan = 5;
+    td.colSpan = 6;
     tr.appendChild(td);
     body.appendChild(tr);
     return;
   }
+  var ttlOptions = [
+    { v: 0, label: '无限' },
+    { v: 30, label: '30 天' },
+    { v: 7, label: '7 天' },
+    { v: 1, label: '1 天' }
+  ];
   list.forEach(function (g) {
     var tr = el('tr');
     tr.appendChild(el('td', (g.client_name || g.client_id || '—'), 't-name'));
     tr.appendChild(el('td', fmtUnix(g.created_at)));
     tr.appendChild(el('td', fmtUnix(g.last_used_at)));
-    tr.appendChild(el('td', fmtUnix(g.refresh_expires_at)));
+    var ttlTd = el('td');
+    var sel = document.createElement('select');
+    sel.style.cssText = 'padding:3px 6px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:12px';
+    ttlOptions.forEach(function (opt) {
+      var o = document.createElement('option');
+      o.value = String(opt.v);
+      o.textContent = opt.label;
+      sel.appendChild(o);
+    });
+    var curTTL = typeof g.refresh_ttl_days === 'number' ? g.refresh_ttl_days : 0;
+    sel.value = String(curTTL);
+    sel.onchange = function () {
+      var nextTTL = parseInt(sel.value, 10);
+      sel.disabled = true;
+      fetch('/ui/api/oauth/grant-ttl', { method: 'POST', headers: UI_HEADERS, body: JSON.stringify({ id: g.id, ttl_days: nextTTL }) })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res.ok) {
+            toast('oauth-pairing-msg', '已更新授权有效期', true);
+            renderOAuthGrants(res.grants || []);
+          } else {
+            toast('oauth-pairing-msg', res.error || '更新失败', false);
+            sel.value = String(curTTL);
+          }
+        })
+        .catch(function () {
+          toast('oauth-pairing-msg', '请求失败', false);
+          sel.value = String(curTTL);
+        })
+        .finally(function () { sel.disabled = false; });
+    };
+    ttlTd.appendChild(sel);
+    tr.appendChild(ttlTd);
+    tr.appendChild(el('td', g.refresh_expires_at ? fmtUnix(g.refresh_expires_at) : '无限'));
     var act = el('td', null, 'col-actions');
     var btn = el('button', '撤销', 'btn btn-danger btn-sm');
     btn.onclick = function () {
@@ -1543,6 +1598,11 @@ $('btn-oauth-copy-endpoint').onclick = copyOAuthEndpoint;
 if ($('opt-require-pairing-window')) {
   $('opt-require-pairing-window').onchange = function () {
     postSettings({ require_pairing_window: $('opt-require-pairing-window').checked }, 'oauth-pairing-msg', '已更新并立即生效');
+  };
+}
+if ($('oauth-default-grant-ttl')) {
+  $('oauth-default-grant-ttl').onchange = function () {
+    postSettings({ oauth_default_grant_ttl_days: parseInt($('oauth-default-grant-ttl').value, 10) }, 'oauth-pairing-msg', '已更新并立即生效');
   };
 }
 if ($('btn-oauth-window-open')) {

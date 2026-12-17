@@ -625,3 +625,141 @@ func TestOAuthTokenRejectsQueryStringParams(t *testing.T) {
 		t.Fatalf("query refresh_token expected 400, got %d: %s", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestOAuthGrantTTLDefaultAndPerGrantConfig(t *testing.T) {
+	s := newOAuthTestServer(t)
+	settingsPath := filepath.Join(s.defaultRoot(), ".runtime", "settings.json")
+	rs, err := loadSettings(settingsPath, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.settings = rs
+	u := &localUI{server: s}
+
+	if got := s.settings.oauthDefaultGrantTTLDaysValue(); got != 0 {
+		t.Fatalf("expected default oauth grant TTL to be 0 (unlimited), got %d", got)
+	}
+
+	// 1. New grant under default setting must be unlimited (RefreshesAt == 0).
+	cid1, _, refresh1, _, _ := fullOAuthFlow(t, s, "client-unlimited")
+	grants := s.oauthGrantSummaries()
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	g1 := grants[0]
+	if !g1.Active || g1.RefreshTTLDays != 0 || g1.RefreshExpires != 0 {
+		t.Fatalf("expected unlimited active grant, got %+v", g1)
+	}
+
+	// Unlimited grant must survive pruneLocked and stay unlimited after refresh.
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	st.pruneLocked()
+	st.mu.Unlock()
+	if len(s.oauthGrantSummaries()) != 1 {
+		t.Fatal("unlimited grant was unexpectedly pruned")
+	}
+	refForm := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh1},
+		"client_id":     {cid1},
+	}.Encode()
+	refRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(refForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if refRec.Code != http.StatusOK {
+		t.Fatalf("refresh on unlimited grant expected 200, got %d: %s", refRec.Code, refRec.Body.String())
+	}
+	g1After := s.oauthGrantSummaries()[0]
+	if g1After.RefreshTTLDays != 0 || g1After.RefreshExpires != 0 {
+		t.Fatalf("unlimited grant should stay unlimited after refresh, got %+v", g1After)
+	}
+
+	postUI := func(handler http.HandlerFunc, target string, payload any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(b))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Host = "127.0.0.1:8787"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Local-UI", "1")
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s expected 200, got %d: %s", target, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s invalid json: %v", target, err)
+		}
+		return out
+	}
+
+	// 2. Per-grant TTL switching via /ui/api/oauth/grant-ttl: 7 -> 1 -> 30 -> 0.
+	for _, days := range []int{7, 1, 30, 0} {
+		before := time.Now().Unix()
+		res := postUI(u.handleOAuthGrantTTL, "/ui/api/oauth/grant-ttl", map[string]any{
+			"id":       g1.ID,
+			"ttl_days": days,
+		})
+		if ok, _ := res["ok"].(bool); !ok {
+			t.Fatalf("grant-ttl %d failed: %+v", days, res)
+		}
+		cur := s.oauthGrantSummaries()[0]
+		if cur.RefreshTTLDays != days {
+			t.Fatalf("grant-ttl %d: got RefreshTTLDays=%d", days, cur.RefreshTTLDays)
+		}
+		if days == 0 {
+			if cur.RefreshExpires != 0 {
+				t.Fatalf("grant-ttl 0: expected RefreshExpires=0, got %d", cur.RefreshExpires)
+			}
+		} else {
+			want := before + int64(days)*86400
+			if cur.RefreshExpires < want-5 || cur.RefreshExpires > want+30 {
+				t.Fatalf("grant-ttl %d: RefreshExpires=%d out of expected range around %d", days, cur.RefreshExpires, want)
+			}
+		}
+	}
+
+	// 3. Invalid TTL must be rejected.
+	badRes := postUI(u.handleOAuthGrantTTL, "/ui/api/oauth/grant-ttl", map[string]any{
+		"id":       g1.ID,
+		"ttl_days": 15,
+	})
+	if ok, _ := badRes["ok"].(bool); ok {
+		t.Fatalf("invalid ttl_days 15 should be rejected, got %+v", badRes)
+	}
+
+	// 4. Updating default TTL in settings persists and applies only to subsequent grants.
+	setRes := postUI(u.handleSettings, "/ui/api/settings", map[string]any{
+		"oauth_default_grant_ttl_days": 7,
+	})
+	if ok, _ := setRes["ok"].(bool); !ok {
+		t.Fatalf("settings update failed: %+v", setRes)
+	}
+	reloaded, err := loadSettings(settingsPath, nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.oauthDefaultGrantTTLDaysValue(); got != 7 {
+		t.Fatalf("reloaded default TTL expected 7, got %d", got)
+	}
+
+	_, _, _, _, _ = fullOAuthFlow(t, s, "client-7d")
+	all := s.oauthGrantSummaries()
+	if len(all) != 2 {
+		t.Fatalf("expected 2 grants, got %d", len(all))
+	}
+	var foundUnlimited, foundSeven bool
+	for _, g := range all {
+		if g.ID == g1.ID && g.RefreshTTLDays == 0 && g.RefreshExpires == 0 {
+			foundUnlimited = true
+		}
+		if g.ID != g1.ID && g.RefreshTTLDays == 7 && g.RefreshExpires > time.Now().Unix() {
+			foundSeven = true
+		}
+	}
+	if !foundUnlimited || !foundSeven {
+		t.Fatalf("expected independent per-grant TTLs (0 and 7), got %+v", all)
+	}
+}

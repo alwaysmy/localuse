@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"log"
 	"math/big"
@@ -102,11 +103,40 @@ type oauthGrant struct {
 	ClientID        string `json:"client_id"`
 	RefreshSHA256   string `json:"refresh_sha256"`
 	RefreshesAt     int64  `json:"refresh_expires_at"`
+	RefreshTTLDays  *int   `json:"refresh_ttl_days,omitempty"`
 	CreatedAt       int64  `json:"created_at"`
 	LastUsedAt      int64  `json:"last_used_at"`
 	AccessSHA256    string `json:"access_sha256,omitempty"`
 	AccessExpiresAt int64  `json:"access_expires_at"`
 	CodeHash        string `json:"code_hash,omitempty"`
+}
+
+func validOAuthGrantTTLDays(days int) bool {
+	return days == 0 || days == 1 || days == 7 || days == 30
+}
+
+func oauthGrantExpiresAt(now int64, ttlDays int) int64 {
+	if ttlDays <= 0 {
+		return 0
+	}
+	return now + int64(ttlDays)*int64(24*time.Hour/time.Second)
+}
+
+func (g *oauthGrant) isActiveAt(now int64) bool {
+	return g != nil && (g.RefreshesAt == 0 || g.RefreshesAt > now)
+}
+
+func (g *oauthGrant) effectiveTTLDays() int {
+	if g == nil {
+		return 0
+	}
+	if g.RefreshTTLDays != nil {
+		return *g.RefreshTTLDays
+	}
+	if g.RefreshesAt == 0 {
+		return 0
+	}
+	return int(oauthRefreshTTL / (24 * time.Hour))
 }
 
 type oauthCode struct {
@@ -210,7 +240,7 @@ func (st *oauthStore) deleteGrantLocked(id string) {
 
 func (st *oauthStore) clientHasActiveGrantLocked(clientID string, now int64) bool {
 	for _, g := range st.grants {
-		if g.ClientID == clientID && g.RefreshExpires() > now {
+		if g.ClientID == clientID && g.isActiveAt(now) {
 			return true
 		}
 	}
@@ -338,7 +368,7 @@ func (st *oauthStore) pruneLocked() {
 	now := time.Now().Unix()
 	st.lastPrunedAt = now
 	for id, g := range st.grants {
-		if g.RefreshExpires() <= now {
+		if !g.isActiveAt(now) {
 			st.deleteGrantLocked(id)
 		}
 	}
@@ -1551,11 +1581,14 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	recClientID := rec.ClientID
 	rec.UsedAt = now
 	rec.GrantID = grantID
+	ttlDays := s.settings.oauthDefaultGrantTTLDaysValue()
+	ttlDaysCopy := ttlDays
 	st.putGrantLocked(&oauthGrant{
 		ID:              grantID,
 		ClientID:        recClientID,
 		RefreshSHA256:   hashToken(refresh),
-		RefreshesAt:     now + int64(oauthRefreshTTL.Seconds()),
+		RefreshesAt:     oauthGrantExpiresAt(now, ttlDays),
+		RefreshTTLDays:  &ttlDaysCopy,
 		CreatedAt:       now,
 		LastUsedAt:      now,
 		AccessSHA256:    hashToken(access),
@@ -1612,7 +1645,7 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		// absorbs concurrent multi-tab refreshes and transient retries for the
 		// exact same client_id + resource without extending token lifetime.
 		if gr := st.refreshGrace[hash]; gr != nil && gr.GraceUntil > now {
-			if g, alive := st.grants[gr.GrantID]; alive && g.RefreshesAt > now && g.AccessExpiresAt > now {
+			if g, alive := st.grants[gr.GrantID]; alive && g.isActiveAt(now) && g.AccessExpiresAt > now {
 				clientMatches := clientID == "" || gr.ClientID == clientID
 				resourceMatches := gr.Resource == resource
 				if clientMatches && resourceMatches {
@@ -1658,7 +1691,7 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if grant == nil || grant.RefreshesAt <= now {
+	if grant == nil || !grant.isActiveAt(now) {
 		st.mu.Unlock()
 		s.oauthAuditCredential("oauth_token", clientID, refresh, "invalid_refresh", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired refresh token")
@@ -1699,7 +1732,7 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 	grant.AccessSHA256 = hashToken(access)
 	grant.AccessExpiresAt = now + int64(oauthAccessTTL.Seconds())
 	grant.RefreshSHA256 = hashToken(newRefresh)
-	grant.RefreshesAt = now + int64(oauthRefreshTTL.Seconds())
+	grant.RefreshesAt = oauthGrantExpiresAt(now, grant.effectiveTTLDays())
 	grant.LastUsedAt = now
 	st.putGrantLocked(grant)
 	// A fresh rotation supersedes any earlier grace entry for this grant:
@@ -1855,6 +1888,7 @@ type uiOAuthGrant struct {
 	LastUsedAt     int64  `json:"last_used_at"`
 	AccessExpires  int64  `json:"access_expires_at"`
 	RefreshExpires int64  `json:"refresh_expires_at"`
+	RefreshTTLDays int    `json:"refresh_ttl_days"`
 	Active         bool   `json:"active"`
 }
 
@@ -1881,7 +1915,8 @@ func (s *server) oauthGrantSummaries() []uiOAuthGrant {
 			LastUsedAt:     g.LastUsedAt,
 			AccessExpires:  g.AccessExpiresAt,
 			RefreshExpires: g.RefreshesAt,
-			Active:         g.RefreshesAt > now,
+			RefreshTTLDays: g.effectiveTTLDays(),
+			Active:         g.isActiveAt(now),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
@@ -1924,6 +1959,28 @@ func (s *server) revokeOAuthGrant(id string) bool {
 	st.deleteGrantLocked(id)
 	st.saveLocked()
 	return true
+}
+
+func (s *server) setOAuthGrantTTL(id string, ttlDays int) (bool, error) {
+	if !validOAuthGrantTTLDays(ttlDays) {
+		return false, fmt.Errorf("invalid ttl_days %d (must be 0, 1, 7, or 30)", ttlDays)
+	}
+	if s.oauthStoreRef() == nil {
+		return false, fmt.Errorf("oauth store unavailable")
+	}
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	g, ok := st.grants[id]
+	if !ok {
+		return false, nil
+	}
+	now := time.Now().Unix()
+	daysCopy := ttlDays
+	g.RefreshTTLDays = &daysCopy
+	g.RefreshesAt = oauthGrantExpiresAt(now, ttlDays)
+	st.saveLocked()
+	return true, nil
 }
 
 func (u *localUI) handleOAuthPairing(w http.ResponseWriter, r *http.Request) {
@@ -2027,6 +2084,35 @@ func (u *localUI) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !u.server.revokeOAuthGrant(req.ID) {
+		writeJSON(w, map[string]any{"ok": false, "error": "unknown grant"})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "grants": u.server.oauthGrantSummaries()})
+}
+
+func (u *localUI) handleOAuthGrantTTL(w http.ResponseWriter, r *http.Request) {
+	if !guardUI(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req struct {
+		ID      string `json:"id"`
+		TTLDays int    `json:"ttl_days"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		return
+	}
+	ok, err := u.server.setOAuthGrantTTL(req.ID, req.TTLDays)
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if !ok {
 		writeJSON(w, map[string]any{"ok": false, "error": "unknown grant"})
 		return
 	}

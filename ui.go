@@ -45,6 +45,7 @@ func (u *localUI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/oauth/pairing", u.handleOAuthPairing)
 	mux.HandleFunc("/ui/api/oauth/pairing-window", u.handleOAuthPairingWindow)
 	mux.HandleFunc("/ui/api/oauth/grants", u.handleOAuthGrants)
+	mux.HandleFunc("/ui/api/oauth/grant-ttl", u.handleOAuthGrantTTL)
 	mux.HandleFunc("/ui/api/oauth/clients", u.handleOAuthClients)
 	mux.HandleFunc("/ui/api/oauth/revoke", u.handleOAuthRevoke)
 }
@@ -91,8 +92,9 @@ type uiState struct {
 	EffectivePublicURL string             `json:"effective_public_url"`
 	EffectiveBlobURL   string             `json:"effective_blob_url"`
 	CardTools          []string           `json:"card_tools"`
-	OAuthEndpoint      string             `json:"oauth_endpoint"`
-	PairingWindow      *uiPairingWindow   `json:"pairing_window,omitempty"`
+	OAuthEndpoint            string             `json:"oauth_endpoint"`
+	OAuthDefaultGrantTTLDays int                `json:"oauth_default_grant_ttl_days"`
+	PairingWindow            *uiPairingWindow   `json:"pairing_window,omitempty"`
 	AutostartSupported bool               `json:"autostart_supported"`
 }
 
@@ -161,8 +163,9 @@ func (u *localUI) state() uiState {
 		EffectivePublicURL: s.publicBaseURL(),
 		EffectiveBlobURL:   s.blobBaseURL(),
 		CardTools:          s.settings.cardTools(),
-		OAuthEndpoint:      s.oauthBaseURL(nil) + "/mcp",
-		PairingWindow:      &uiPairingWindow{Open: pwOpen, RemainingSec: pwRemain, Until: pwUntilStr},
+		OAuthEndpoint:            s.oauthBaseURL(nil) + "/mcp",
+		OAuthDefaultGrantTTLDays: s.settings.oauthDefaultGrantTTLDaysValue(),
+		PairingWindow:            &uiPairingWindow{Open: pwOpen, RemainingSec: pwRemain, Until: pwUntilStr},
 		AutostartSupported: autostartSupported(),
 		Shell:              s.shell,
 		KeyMasked:          maskKey(s.currentKey()),
@@ -409,9 +412,10 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		RedactOutput           *bool               `json:"redact_output"`
 		AllowExternalPaths     *bool               `json:"allow_external_paths"`
 		AllowAgentAddWorkspace *bool               `json:"allow_agent_add_workspace"`
-		AllowLegacyURLKey      *bool               `json:"allow_legacy_url_key"`
-		RequirePairingWindow   *bool               `json:"require_pairing_window"`
-		Autostart              *bool               `json:"autostart"`
+		AllowLegacyURLKey        *bool               `json:"allow_legacy_url_key"`
+		RequirePairingWindow     *bool               `json:"require_pairing_window"`
+		OAuthDefaultGrantTTLDays *int                `json:"oauth_default_grant_ttl_days"`
+		Autostart                *bool               `json:"autostart"`
 		PromptPresets          *map[string]bool    `json:"prompt_presets"`
 		CustomPrompt           *string             `json:"custom_prompt"`
 		Network                *networkConfig      `json:"network"`
@@ -477,6 +481,12 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if *req.RequirePairingWindow {
 			u.server.closePairingWindow()
+		}
+	}
+	if req.OAuthDefaultGrantTTLDays != nil {
+		if err := u.server.settings.setOAuthDefaultGrantTTLDays(*req.OAuthDefaultGrantTTLDays); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
 	}
 	if req.Autostart != nil {

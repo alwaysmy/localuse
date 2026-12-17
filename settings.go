@@ -175,6 +175,10 @@ type runtimeSettings struct {
 	// /oauth/authorize unless an operator explicitly opens a temporary pairing
 	// window from /ui or the tray. Loopback requests remain unrestricted.
 	requirePairingWindow atomic.Bool
+
+	// oauthDefaultGrantTTLDays is the default refresh-token lifetime in days
+	// for newly issued OAuth grants: 0 = unlimited (default), 1, 7, or 30.
+	oauthDefaultGrantTTLDays atomic.Int64
 }
 
 // cardWildcard turns every destructive tool's card on.
@@ -196,22 +200,24 @@ func newRuntimeSettings(file string) *runtimeSettings {
 	rs.allowAgentAddWorkspace.Store(true)
 	rs.allowLegacyURLKey.Store(true)
 	rs.requirePairingWindow.Store(true)
+	rs.oauthDefaultGrantTTLDays.Store(0)
 	return rs
 }
 
 type settingsDocument struct {
-	ApprovalCards          []string            `json:"approval_cards"`
-	HeredocHint            *bool               `json:"heredoc_hint,omitempty"`
-	RedactOutput           *bool               `json:"redact_output,omitempty"`
-	AllowExternalPaths     *bool               `json:"allow_external_paths,omitempty"`
-	AllowAgentAddWorkspace *bool               `json:"allow_agent_add_workspace,omitempty"`
-	AllowLegacyURLKey      *bool               `json:"allow_legacy_url_key,omitempty"`
-	RequirePairingWindow   *bool               `json:"require_pairing_window,omitempty"`
-	PromptPresets          map[string]bool     `json:"prompt_presets,omitempty"`
-	CustomPrompt           string              `json:"custom_prompt,omitempty"`
-	Network                *networkConfig      `json:"network,omitempty"`
-	Media                  *mediaConfig        `json:"media,omitempty"`
-	Integrations           *integrationsConfig `json:"integrations,omitempty"`
+	ApprovalCards            []string            `json:"approval_cards"`
+	HeredocHint              *bool               `json:"heredoc_hint,omitempty"`
+	RedactOutput             *bool               `json:"redact_output,omitempty"`
+	AllowExternalPaths       *bool               `json:"allow_external_paths,omitempty"`
+	AllowAgentAddWorkspace   *bool               `json:"allow_agent_add_workspace,omitempty"`
+	AllowLegacyURLKey        *bool               `json:"allow_legacy_url_key,omitempty"`
+	RequirePairingWindow     *bool               `json:"require_pairing_window,omitempty"`
+	OAuthDefaultGrantTTLDays *int                `json:"oauth_default_grant_ttl_days,omitempty"`
+	PromptPresets            map[string]bool     `json:"prompt_presets,omitempty"`
+	CustomPrompt             string              `json:"custom_prompt,omitempty"`
+	Network                  *networkConfig      `json:"network,omitempty"`
+	Media                    *mediaConfig        `json:"media,omitempty"`
+	Integrations             *integrationsConfig `json:"integrations,omitempty"`
 }
 
 // loadSettings reads the persisted switches, falling back to the given seed when
@@ -270,6 +276,9 @@ func loadSettings(path string, seedCards []string, seedHeredoc, seedRedact bool)
 	if doc.RequirePairingWindow != nil {
 		rs.requirePairingWindow.Store(*doc.RequirePairingWindow)
 	}
+	if doc.OAuthDefaultGrantTTLDays != nil && validOAuthGrantTTLDays(*doc.OAuthDefaultGrantTTLDays) {
+		rs.oauthDefaultGrantTTLDays.Store(int64(*doc.OAuthDefaultGrantTTLDays))
+	}
 	if doc.Network != nil {
 		rs.network = normalizeNetworkConfig(*doc.Network)
 	}
@@ -314,9 +323,10 @@ func (rs *runtimeSettings) save() error {
 		RedactOutput:           boolPtr(rs.redactOutput.Load()),
 		AllowExternalPaths:     boolPtr(rs.allowExternalPaths.Load()),
 		AllowAgentAddWorkspace: boolPtr(rs.allowAgentAddWorkspace.Load()),
-		AllowLegacyURLKey:      boolPtr(rs.allowLegacyURLKey.Load()),
-		RequirePairingWindow:   boolPtr(rs.requirePairingWindow.Load()),
-		PromptPresets:          presetsCopy,
+		AllowLegacyURLKey:        boolPtr(rs.allowLegacyURLKey.Load()),
+		RequirePairingWindow:     boolPtr(rs.requirePairingWindow.Load()),
+		OAuthDefaultGrantTTLDays: intPtr(int(rs.oauthDefaultGrantTTLDays.Load())),
+		PromptPresets:            presetsCopy,
 		CustomPrompt:           custom,
 		Network:                &netCfg,
 		Media:                  &mediaCfg,
@@ -414,7 +424,30 @@ func (rs *runtimeSettings) setRequirePairingWindow(on bool) error {
 	return nil
 }
 
+func (rs *runtimeSettings) oauthDefaultGrantTTLDaysValue() int {
+	if rs == nil {
+		return 0
+	}
+	return int(rs.oauthDefaultGrantTTLDays.Load())
+}
+
+func (rs *runtimeSettings) setOAuthDefaultGrantTTLDays(days int) error {
+	if !validOAuthGrantTTLDays(days) {
+		return fmt.Errorf("invalid oauth_default_grant_ttl_days %d (allowed: 0, 1, 7, 30)", days)
+	}
+	if rs == nil {
+		return nil
+	}
+	prev := rs.oauthDefaultGrantTTLDays.Swap(int64(days))
+	if err := rs.save(); err != nil {
+		rs.oauthDefaultGrantTTLDays.Store(prev)
+		return err
+	}
+	return nil
+}
+
 func boolPtr(v bool) *bool { return &v }
+func intPtr(v int) *int    { return &v }
 
 // cardsFor reports whether this tool should advertise destructiveHint.
 func (rs *runtimeSettings) cardsFor(tool string) bool {
