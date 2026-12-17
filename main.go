@@ -109,7 +109,7 @@ func main() {
 	flag.StringVar(&cfg.auditPath, "audit", filepath.Join(".runtime", "audit.jsonl"), "path to the JSONL audit log")
 	flag.StringVar(&cfg.logFile, "log", filepath.Join(".runtime", "localuse.log"), "path to the runtime log file (empty disables file logging)")
 	flag.Int64Var(&maxBodyMB, "max-body-mb", 16, "maximum request body size in MiB")
-	flag.IntVar(&cfg.maxJobs, "max-jobs", 32, "maximum number of concurrently running jobs")
+	flag.IntVar(&cfg.maxJobs, "max-jobs", 256, "maximum number of concurrently running jobs")
 	flag.Var(&denyPatterns, "deny", "extra regex; matching commands are refused (repeatable)")
 	flag.BoolVar(&noDefaultDeny, "no-default-deny", false, "disable the built-in destructive-command deny list")
 	flag.StringVar(&cfg.shell, "shell", "pwsh", "shell for the shell tool: pwsh or bash")
