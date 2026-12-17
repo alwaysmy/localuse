@@ -43,6 +43,7 @@ func shellDescription(shell string, heredocHint bool) string {
 	if heredocHint {
 		base += heredocShellNote
 	}
+	base += " When launching GUI-subsystem executables in batch mode (e.g. LTspice -b -Run), hide their window (Python STARTUPINFO SW_HIDE + CREATE_NO_WINDOW, or PowerShell Start-Process -WindowStyle Hidden -Wait) so they do not steal desktop focus."
 	switch shell {
 	case "bash":
 		return base + " Shell: Git Bash on Windows. Use Unix-style paths (e.g., /d/AI/project)."
@@ -278,17 +279,17 @@ func buildTools(shell string, everythingEnabled bool) []*toolSpec {
 			Destructive: true,
 			OpenWorld:   true,
 			Schema: obj(map[string]any{
-				"workspace":   str("Name of a configured workspace; required when multiple workspaces exist unless cwd is an absolute path inside one"),
-				"cwd":         str("Working directory, relative to the workspace root or absolute inside it"),
-				"command":     str("Command text, interpreted by the server-configured shell. Mutually exclusive with profile."),
+				"workspace":        str("Name of a configured workspace; required when multiple workspaces exist unless cwd is an absolute path inside one"),
+				"cwd":              str("Working directory, relative to the workspace root or absolute inside it"),
+				"command":          str("Command text, interpreted by the server-configured shell. Mutually exclusive with profile."),
 				"profile":          str("Name of a configured agent profile (see list_models). Mutually exclusive with command. When set, prompt is required."),
 				"prompt":           str("Prompt text for a profile-based job. Required when profile is set."),
 				"model":            str("Optional model ID override (any Magpie model ID from list_models) for a profile-based job; omit to use the profile's default model."),
 				"reasoning_effort": str("Optional reasoning/thinking effort override for a profile-based job (off, minimal, low, medium, high, xhigh, max, auto); omit to use the profile's default."),
-				"background":  boolean("Return job_id immediately without waiting (default false for command; profile runs in background by default)", false),
-				"wait_ms":     integer("How long to wait before returning a job_id (default 15000 for command, 0 for profile; max 300000)", 15000),
-				"timeout_ms":  integer("Wall-clock lifetime limit in milliseconds (default 1800000, max 3600000)", 1800000),
-				"interactive": boolean("Allow the process to read stdin (no -NonInteractive); answer later with job_control(action=\"input\")", false),
+				"background":       boolean("Return job_id immediately without waiting (default false for command; profile runs in background by default)", false),
+				"wait_ms":          integer("How long to wait before returning a job_id (default 15000 for command, 0 for profile; max 300000)", 15000),
+				"timeout_ms":       integer("Wall-clock lifetime limit in milliseconds (default 1800000, max 3600000)", 1800000),
+				"interactive":      boolean("Allow the process to read stdin (no -NonInteractive); answer later with job_control(action=\"input\")", false),
 			}),
 			Handler: handleShell,
 		},

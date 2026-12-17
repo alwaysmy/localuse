@@ -1115,6 +1115,11 @@ func (s *server) handleOAuthAuthorizeGET(w http.ResponseWriter, r *http.Request)
 	method := q.Get("code_challenge_method")
 	resource := q.Get("resource")
 	state := q.Get("state")
+	if len(state) > 512 {
+		s.oauthAudit("oauth_authorize", clientID, "", "state_too_long", false)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "state exceeds maximum length of 512 bytes")
+		return
+	}
 	if challenge == "" || method != "S256" {
 		s.oauthAudit("oauth_authorize", clientID, "", "pkce_required", false)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "PKCE with code_challenge_method=S256 is required")

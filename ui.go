@@ -70,33 +70,33 @@ type uiMagpieSummary struct {
 }
 
 type uiState struct {
-	Name               string             `json:"name"`
-	Version            string             `json:"version"`
-	Uptime             string             `json:"uptime"`
-	ListenAddr         string             `json:"listen_addr"`
-	Roots              []string           `json:"roots"`
-	Workspaces         []workspaceEntry   `json:"workspaces"`
-	Shell              string             `json:"shell"`
-	Tools              []uiTool           `json:"tools"`
-	KeyMasked          string             `json:"key_masked"`
-	Tunnel             *tunnelStatus      `json:"tunnel,omitempty"`
-	Jobs               []jobSummary       `json:"jobs"`
-	Profiles           []string           `json:"profiles"`
-	ProfileDetails     []uiProfile        `json:"profile_details"`
-	Magpie             *uiMagpieSummary   `json:"magpie,omitempty"`
-	Settings           map[string]bool    `json:"settings"`
-	PromptPresets      []uiPromptPreset   `json:"prompt_presets"`
-	CustomPrompt       string             `json:"custom_prompt"`
-	Network            networkConfig      `json:"network"`
-	Media              mediaConfig        `json:"media"`
-	Integrations       integrationsConfig `json:"integrations"`
-	EffectivePublicURL string             `json:"effective_public_url"`
-	EffectiveBlobURL   string             `json:"effective_blob_url"`
-	CardTools          []string           `json:"card_tools"`
+	Name                     string             `json:"name"`
+	Version                  string             `json:"version"`
+	Uptime                   string             `json:"uptime"`
+	ListenAddr               string             `json:"listen_addr"`
+	Roots                    []string           `json:"roots"`
+	Workspaces               []workspaceEntry   `json:"workspaces"`
+	Shell                    string             `json:"shell"`
+	Tools                    []uiTool           `json:"tools"`
+	KeyMasked                string             `json:"key_masked"`
+	Tunnel                   *tunnelStatus      `json:"tunnel,omitempty"`
+	Jobs                     []jobSummary       `json:"jobs"`
+	Profiles                 []string           `json:"profiles"`
+	ProfileDetails           []uiProfile        `json:"profile_details"`
+	Magpie                   *uiMagpieSummary   `json:"magpie,omitempty"`
+	Settings                 map[string]bool    `json:"settings"`
+	PromptPresets            []uiPromptPreset   `json:"prompt_presets"`
+	CustomPrompt             string             `json:"custom_prompt"`
+	Network                  networkConfig      `json:"network"`
+	Media                    mediaConfig        `json:"media"`
+	Integrations             integrationsConfig `json:"integrations"`
+	EffectivePublicURL       string             `json:"effective_public_url"`
+	EffectiveBlobURL         string             `json:"effective_blob_url"`
+	CardTools                []string           `json:"card_tools"`
 	OAuthEndpoint            string             `json:"oauth_endpoint"`
 	OAuthDefaultGrantTTLDays int                `json:"oauth_default_grant_ttl_days"`
 	PairingWindow            *uiPairingWindow   `json:"pairing_window,omitempty"`
-	AutostartSupported bool               `json:"autostart_supported"`
+	AutostartSupported       bool               `json:"autostart_supported"`
 }
 
 type uiPairingWindow struct {
@@ -156,20 +156,20 @@ func (u *localUI) state() uiState {
 			"require_pairing_window":    s.settings == nil || s.settings.requirePairingWindowEnabled(),
 			"autostart":                 autostartOn,
 		},
-		PromptPresets:      s.settings.presetsList(),
-		CustomPrompt:       s.settings.getCustomPrompt(),
-		Network:            s.settings.getNetwork(),
-		Media:              s.settings.getMedia(),
-		Integrations:       s.settings.getIntegrations(),
-		EffectivePublicURL: s.publicBaseURL(),
-		EffectiveBlobURL:   s.blobBaseURL(),
-		CardTools:          s.settings.cardTools(),
+		PromptPresets:            s.settings.presetsList(),
+		CustomPrompt:             s.settings.getCustomPrompt(),
+		Network:                  s.settings.getNetwork(),
+		Media:                    s.settings.getMedia(),
+		Integrations:             s.settings.getIntegrations(),
+		EffectivePublicURL:       s.publicBaseURL(),
+		EffectiveBlobURL:         s.blobBaseURL(),
+		CardTools:                s.settings.cardTools(),
 		OAuthEndpoint:            s.oauthBaseURL(nil) + "/mcp",
 		OAuthDefaultGrantTTLDays: s.settings.oauthDefaultGrantTTLDaysValue(),
 		PairingWindow:            &uiPairingWindow{Open: pwOpen, RemainingSec: pwRemain, Until: pwUntilStr},
-		AutostartSupported: autostartSupported(),
-		Shell:              s.shell,
-		KeyMasked:          maskKey(s.currentKey()),
+		AutostartSupported:       autostartSupported(),
+		Shell:                    s.shell,
+		KeyMasked:                maskKey(s.currentKey()),
 	}
 	for _, t := range s.currentTools() {
 		st.Tools = append(st.Tools, uiTool{
@@ -246,10 +246,11 @@ func maskKey(k string) string {
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return string(r[:n]) + "..."
 }
 
 func firstSentence(s string) string {
@@ -409,20 +410,20 @@ func (u *localUI) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ApprovalCards          *[]string           `json:"approval_cards"`
-		HeredocHint            *bool               `json:"heredoc_hint"`
-		RedactOutput           *bool               `json:"redact_output"`
-		AllowExternalPaths     *bool               `json:"allow_external_paths"`
-		AllowAgentAddWorkspace *bool               `json:"allow_agent_add_workspace"`
+		ApprovalCards            *[]string           `json:"approval_cards"`
+		HeredocHint              *bool               `json:"heredoc_hint"`
+		RedactOutput             *bool               `json:"redact_output"`
+		AllowExternalPaths       *bool               `json:"allow_external_paths"`
+		AllowAgentAddWorkspace   *bool               `json:"allow_agent_add_workspace"`
 		AllowLegacyURLKey        *bool               `json:"allow_legacy_url_key"`
 		RequirePairingWindow     *bool               `json:"require_pairing_window"`
 		OAuthDefaultGrantTTLDays *int                `json:"oauth_default_grant_ttl_days"`
 		Autostart                *bool               `json:"autostart"`
-		PromptPresets          *map[string]bool    `json:"prompt_presets"`
-		CustomPrompt           *string             `json:"custom_prompt"`
-		Network                *networkConfig      `json:"network"`
-		Media                  *mediaConfig        `json:"media"`
-		Integrations           *integrationsConfig `json:"integrations"`
+		PromptPresets            *map[string]bool    `json:"prompt_presets"`
+		CustomPrompt             *string             `json:"custom_prompt"`
+		Network                  *networkConfig      `json:"network"`
+		Media                    *mediaConfig        `json:"media"`
+		Integrations             *integrationsConfig `json:"integrations"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})

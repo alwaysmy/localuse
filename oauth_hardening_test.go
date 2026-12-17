@@ -763,3 +763,29 @@ func TestOAuthGrantTTLDefaultAndPerGrantConfig(t *testing.T) {
 		t.Fatalf("expected independent per-grant TTLs (0 and 7), got %+v", all)
 	}
 }
+
+func TestOAuthAuthorizeStateLengthLimit(t *testing.T) {
+	s := newOAuthTestServer(t)
+	redirectURI := "https://client.example.com/cb"
+	clientID, _ := registerClientWithMethod(t, s, "none")
+	_, challenge := pkcePair()
+
+	makeReq := func(state string) *httptest.ResponseRecorder {
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {redirectURI},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"state":                 {state},
+		}
+		return oauthRequest(t, s, http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
+	}
+
+	if rec := makeReq(strings.Repeat("a", 513)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 513-byte state, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := makeReq(strings.Repeat("b", 512)); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 512-byte state, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

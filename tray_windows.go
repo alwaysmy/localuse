@@ -238,7 +238,7 @@ func runTray(s *server, consoleURL string, onQuit func()) {
 
 // setTip refreshes the hover text with the current tool count and shell.
 func (a *trayApp) setTip() {
-	text := fmt.Sprintf("%s — %d tools, %s", serverName, len(a.srv.tools), a.srv.shell)
+	text := fmt.Sprintf("%s — %d tools, %s", serverName, len(a.srv.currentTools()), a.srv.shell)
 	if a.tunnelOn {
 		text += ", public"
 	} else {
@@ -324,10 +324,11 @@ func trayWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			app.nidMu.Lock()
 			added, _, nerr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&app.nid)))
 			app.nidMu.Unlock()
-			if added == 0 {
-				log.Printf("tray: re-register after TaskbarCreated failed (%v)", nerr)
-			} else {
+			if added != 0 {
 				log.Printf("tray: icon restored after TaskbarCreated")
+			} else {
+				log.Printf("tray: re-register after TaskbarCreated failed (%v); retrying", nerr)
+				go retryTrayRegister(hwnd, app)
 			}
 		}
 		return 0
@@ -619,4 +620,35 @@ func togglePairingWindow() {
 		return
 	}
 	app.notify("OAuth pairing open (5m)", fmt.Sprintf("Pairing code: %s", code))
+}
+
+// retryTrayRegister retries Shell_NotifyIcon(NIM_ADD) with short backoff after
+// TaskbarCreated, because explorer.exe may broadcast TaskbarCreated slightly
+// before the notification area is ready to accept registrations.
+func retryTrayRegister(hwnd uintptr, app *trayApp) {
+	backoffs := []time.Duration{
+		500 * time.Millisecond,
+		1 * time.Second,
+		2 * time.Second,
+		5 * time.Second,
+	}
+	for i, d := range backoffs {
+		time.Sleep(d)
+		trayMutex.Lock()
+		stillAlive := trayHWND == hwnd && trayAppRef == app
+		trayMutex.Unlock()
+		if !stillAlive {
+			return
+		}
+		app.nidMu.Lock()
+		added, _, nerr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&app.nid)))
+		app.nidMu.Unlock()
+		if added != 0 {
+			log.Printf("tray: icon restored after TaskbarCreated (retry %d)", i+1)
+			return
+		}
+		if i == len(backoffs)-1 {
+			log.Printf("tray: re-register after TaskbarCreated gave up after %d retries (%v)", len(backoffs), nerr)
+		}
+	}
 }

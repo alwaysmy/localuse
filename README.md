@@ -73,6 +73,8 @@ When calling `localuse` over MCP:
 Read tools carry `readOnlyHint: true` (no confirmation in clients that honour hints).
 Writes and commands carry `destructiveHint` / `openWorldHint`.
 
+> **Note on `workspace_info(add_path)`:** By design for convenience in trusted sessions, `workspace_info` currently retains `readOnlyHint: true` while `allow_agent_add_workspace` defaults to **on** (persisting newly registered directories to `workspaces.json` without a client confirmation card). If you want strict operator-only control over workspace roots, turn off **Allow Agent to register workspaces** in `/ui` → Workspaces.
+
 ## Build and run
 
 Build with the GUI subsystem so the server never owns a console window:

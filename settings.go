@@ -38,6 +38,13 @@ var builtinPromptPresets = []promptPreset{
 		DefaultOn:   true,
 	},
 	{
+		ID:          "hide_gui_subprocesses",
+		Title:       "Hide batch GUI subprocesses",
+		Description: "Remind the model to launch GUI-subsystem executables (e.g. LTspice -b -Run) with hidden-window flags so they do not steal Windows foreground focus or switch IME state.",
+		Instruction: "\n- When launching GUI-subsystem executables in batch/headless mode (such as LTspice.exe -b -Run), always hide their window so they do not steal Windows foreground focus or switch the user's IME: in Python pass startupinfo=STARTUPINFO(dwFlags=STARTF_USESHOWWINDOW, wShowWindow=SW_HIDE) and creationflags=CREATE_NO_WINDOW; in PowerShell use Start-Process -WindowStyle Hidden -Wait.",
+		DefaultOn:   true,
+	},
+	{
 		ID:          "prefer_omp",
 		Title:       "Prefer omp subagent",
 		Description: "Instruct the model to prioritize omp profiles over pi/opencode when delegating local subagent tasks.",
@@ -318,18 +325,18 @@ func (rs *runtimeSettings) save() error {
 	rs.mu.RUnlock()
 
 	doc := settingsDocument{
-		ApprovalCards:          rs.cardTools(),
-		HeredocHint:            boolPtr(presetsCopy["heredoc"]),
-		RedactOutput:           boolPtr(rs.redactOutput.Load()),
-		AllowExternalPaths:     boolPtr(rs.allowExternalPaths.Load()),
-		AllowAgentAddWorkspace: boolPtr(rs.allowAgentAddWorkspace.Load()),
+		ApprovalCards:            rs.cardTools(),
+		HeredocHint:              boolPtr(presetsCopy["heredoc"]),
+		RedactOutput:             boolPtr(rs.redactOutput.Load()),
+		AllowExternalPaths:       boolPtr(rs.allowExternalPaths.Load()),
+		AllowAgentAddWorkspace:   boolPtr(rs.allowAgentAddWorkspace.Load()),
 		AllowLegacyURLKey:        boolPtr(rs.allowLegacyURLKey.Load()),
 		RequirePairingWindow:     boolPtr(rs.requirePairingWindow.Load()),
 		OAuthDefaultGrantTTLDays: intPtr(int(rs.oauthDefaultGrantTTLDays.Load())),
 		PromptPresets:            presetsCopy,
-		CustomPrompt:           custom,
-		Network:                &netCfg,
-		Media:                  &mediaCfg,
+		CustomPrompt:             custom,
+		Network:                  &netCfg,
+		Media:                    &mediaCfg,
 	}
 	if hasInt {
 		doc.Integrations = &intCfg

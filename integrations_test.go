@@ -157,3 +157,13 @@ func TestIntegrationsHotReloadViaUI(t *testing.T) {
 		t.Fatal("magpie should be nil after clearing magpie_url")
 	}
 }
+
+func TestTruncateUTF8Safe(t *testing.T) {
+	in := "你好世界abc"
+	if got := truncate(in, 4); got != "你好世界..." {
+		t.Fatalf("truncate(%q, 4) = %q, want %q", in, got, "你好世界...")
+	}
+	if got := truncate(in, 7); got != in {
+		t.Fatalf("truncate(%q, 7) = %q, want unchanged", in, got)
+	}
+}
