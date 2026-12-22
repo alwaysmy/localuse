@@ -39,7 +39,8 @@ const (
 	oauthCodeTTL                   = 120 * time.Second
 	oauthAccessTTL                 = 60 * time.Minute
 	oauthRefreshTTL                = 30 * 24 * time.Hour
-	oauthRefreshGraceTTL           = 20 * time.Second
+	oauthRefreshGraceTTL           = 5 * time.Minute
+	oauthMaxExtraAccess            = 4
 	oauthPairingCodeTTL            = 5 * time.Minute
 	oauthPairingWindowTTL          = 5 * time.Minute
 	oauthPairingMaxFail            = 6
@@ -63,6 +64,7 @@ type oauthClient struct {
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
 	ClientSecretSHA256      string   `json:"client_secret_sha256,omitempty"`
 	CreatedAt               int64    `json:"created_at"`
+	LastGrantAt             int64    `json:"last_grant_at,omitempty"`
 }
 
 func (c *oauthClient) authMethod() string {
@@ -70,6 +72,11 @@ func (c *oauthClient) authMethod() string {
 		return "none"
 	}
 	return c.TokenEndpointAuthMethod
+}
+
+func (c *oauthClient) isConfidential() bool {
+	m := c.authMethod()
+	return m == "client_secret_post" || m == "client_secret_basic"
 }
 
 // oauthRefreshGrace caches the newly minted tokens for a short idempotency
@@ -98,17 +105,23 @@ type oauthPending struct {
 	ClientAddr    string `json:"client_addr,omitempty"`
 }
 
+type oauthAccessToken struct {
+	SHA256    string `json:"sha256"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
 type oauthGrant struct {
-	ID              string `json:"id"`
-	ClientID        string `json:"client_id"`
-	RefreshSHA256   string `json:"refresh_sha256"`
-	RefreshesAt     int64  `json:"refresh_expires_at"`
-	RefreshTTLDays  *int   `json:"refresh_ttl_days,omitempty"`
-	CreatedAt       int64  `json:"created_at"`
-	LastUsedAt      int64  `json:"last_used_at"`
-	AccessSHA256    string `json:"access_sha256,omitempty"`
-	AccessExpiresAt int64  `json:"access_expires_at"`
-	CodeHash        string `json:"code_hash,omitempty"`
+	ID              string             `json:"id"`
+	ClientID        string             `json:"client_id"`
+	RefreshSHA256   string             `json:"refresh_sha256"`
+	RefreshesAt     int64              `json:"refresh_expires_at"`
+	RefreshTTLDays  *int               `json:"refresh_ttl_days,omitempty"`
+	CreatedAt       int64              `json:"created_at"`
+	LastUsedAt      int64              `json:"last_used_at"`
+	AccessSHA256    string             `json:"access_sha256,omitempty"`
+	AccessExpiresAt int64              `json:"access_expires_at"`
+	ExtraAccess     []oauthAccessToken `json:"extra_access,omitempty"`
+	CodeHash        string             `json:"code_hash,omitempty"`
 }
 
 func validOAuthGrantTTLDays(days int) bool {
@@ -210,12 +223,24 @@ func newOAuthStore(path string) *oauthStore {
 }
 
 func (st *oauthStore) putGrantLocked(g *oauthGrant) {
-	if old, ok := st.grants[g.ID]; ok && old.AccessSHA256 != "" && old.AccessSHA256 != g.AccessSHA256 {
-		delete(st.grantsByAccess, old.AccessSHA256)
+	if old, ok := st.grants[g.ID]; ok {
+		if old.AccessSHA256 != "" {
+			delete(st.grantsByAccess, old.AccessSHA256)
+		}
+		for _, ea := range old.ExtraAccess {
+			if ea.SHA256 != "" {
+				delete(st.grantsByAccess, ea.SHA256)
+			}
+		}
 	}
 	st.grants[g.ID] = g
 	if g.AccessSHA256 != "" {
 		st.grantsByAccess[g.AccessSHA256] = g
+	}
+	for _, ea := range g.ExtraAccess {
+		if ea.SHA256 != "" {
+			st.grantsByAccess[ea.SHA256] = g
+		}
 	}
 }
 
@@ -223,6 +248,11 @@ func (st *oauthStore) deleteGrantLocked(id string) {
 	if g, ok := st.grants[id]; ok {
 		if g.AccessSHA256 != "" {
 			delete(st.grantsByAccess, g.AccessSHA256)
+		}
+		for _, ea := range g.ExtraAccess {
+			if ea.SHA256 != "" {
+				delete(st.grantsByAccess, ea.SHA256)
+			}
 		}
 		delete(st.grants, id)
 	}
@@ -245,6 +275,21 @@ func (st *oauthStore) clientHasActiveGrantLocked(clientID string, now int64) boo
 		}
 	}
 	return false
+}
+
+// clientExpiredLocked reports whether a registered client has expired and
+// should no longer be accepted or kept. Previously-authorized clients
+// (LastGrantAt > 0) are retained so hosted connectors can re-link without
+// hitting unregistered_client; never-authorized DCR probes still expire after
+// oauthClientTTL (24h).
+func (st *oauthStore) clientExpiredLocked(c *oauthClient, now int64) bool {
+	if c == nil {
+		return true
+	}
+	if c.LastGrantAt > 0 || st.clientHasActiveGrantLocked(c.ClientID, now) {
+		return false
+	}
+	return now-c.CreatedAt > int64(oauthClientTTL.Seconds())
 }
 
 func (st *oauthStore) load() {
@@ -275,6 +320,9 @@ func (st *oauthStore) load() {
 	for i := range doc.Grants {
 		g := doc.Grants[i]
 		st.putGrantLocked(&g)
+		if c := st.clients[g.ClientID]; c != nil && g.CreatedAt > c.LastGrantAt {
+			c.LastGrantAt = g.CreatedAt
+		}
 	}
 	now := time.Now().Unix()
 	for _, h := range doc.Revoked {
@@ -370,14 +418,26 @@ func (st *oauthStore) pruneLocked() {
 	for id, g := range st.grants {
 		if !g.isActiveAt(now) {
 			st.deleteGrantLocked(id)
+			continue
+		}
+		if len(g.ExtraAccess) > 0 {
+			kept := g.ExtraAccess[:0]
+			for _, ea := range g.ExtraAccess {
+				if ea.ExpiresAt > now && ea.SHA256 != "" {
+					kept = append(kept, ea)
+				} else if ea.SHA256 != "" {
+					delete(st.grantsByAccess, ea.SHA256)
+				}
+			}
+			if len(kept) == 0 {
+				g.ExtraAccess = nil
+			} else {
+				g.ExtraAccess = kept
+			}
 		}
 	}
-	activeClients := make(map[string]bool, len(st.grants))
-	for _, g := range st.grants {
-		activeClients[g.ClientID] = true
-	}
 	for id, c := range st.clients {
-		if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) && !activeClients[id] {
+		if st.clientExpiredLocked(c, now) {
 			delete(st.clients, id)
 		}
 	}
@@ -791,15 +851,27 @@ func (s *server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	st.mu.Lock()
 	st.pruneLocked()
 	if len(st.clients) >= oauthMaxClients {
-		// Evict the oldest client without an active grant so an unauthenticated
-		// registration flood cannot lock out legitimate new clients for 24h.
+		// Evict the oldest inactive client so a registration flood cannot lock
+		// out legitimate new clients. Prefer evicting never-authorized probes
+		// (LastGrantAt == 0) before previously-authorized clients.
 		now := time.Now().Unix()
-		var victimID string
-		var victimAt int64 = 1<<63 - 1
+		var probeVictimID, authVictimID string
+		var probeVictimAt, authVictimAt int64 = 1<<63 - 1, 1<<63 - 1
 		for id, c := range st.clients {
-			if !st.clientHasActiveGrantLocked(id, now) && c.CreatedAt < victimAt {
-				victimAt, victimID = c.CreatedAt, id
+			if st.clientHasActiveGrantLocked(id, now) {
+				continue
 			}
+			if c.LastGrantAt == 0 {
+				if c.CreatedAt < probeVictimAt {
+					probeVictimAt, probeVictimID = c.CreatedAt, id
+				}
+			} else if c.LastGrantAt < authVictimAt {
+				authVictimAt, authVictimID = c.LastGrantAt, id
+			}
+		}
+		victimID := probeVictimID
+		if victimID == "" {
+			victimID = authVictimID
 		}
 		if victimID != "" {
 			delete(st.clients, victimID)
@@ -840,7 +912,7 @@ func (s *server) oauthClientValidLocked(clientID, redirectURI string) (*oauthCli
 		return nil, false
 	}
 	now := time.Now().Unix()
-	if now-c.CreatedAt > int64(oauthClientTTL.Seconds()) && !st.clientHasActiveGrantLocked(clientID, now) {
+	if st.clientExpiredLocked(c, now) {
 		return nil, false
 	}
 	for _, u := range c.RedirectURI {
@@ -1600,6 +1672,9 @@ func (s *server) oauthTokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		AccessExpiresAt: now + int64(oauthAccessTTL.Seconds()),
 		CodeHash:        hash,
 	})
+	if c := st.clients[recClientID]; c != nil {
+		c.LastGrantAt = now
+	}
 	st.revokedCodes[hash] = now
 	st.saveLocked()
 	st.mu.Unlock()
@@ -1680,8 +1755,17 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		// Outside the grace window (or mismatched client/resource): OAuth 2.1
-		// §4.3.1 replay detection revokes the entire grant family immediately.
+		// Outside the grace window (or mismatched client/resource):
+		// For confidential clients (which no longer rotate refresh tokens),
+		// reject any legacy pre-upgrade rotated token without deleting the
+		// active grant. For public clients, enforce RFC 9700 / OAuth 2.1 §4.3.1
+		// replay detection by revoking the grant family.
+		if g := st.grants[rec.GrantID]; g != nil && st.clients[g.ClientID].isConfidential() {
+			st.mu.Unlock()
+			s.oauthAuditCredential("oauth_token", clientID, refresh, "invalid_refresh", false)
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired refresh token")
+			return
+		}
 		st.deleteGrantLocked(rec.GrantID)
 		st.saveLocked()
 		st.mu.Unlock()
@@ -1720,43 +1804,64 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
 		return
 	}
-	newRefresh, err := randomOpaqueToken()
-	if err != nil {
-		st.mu.Unlock()
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
-		return
-	}
-	// Rotation: the presented refresh token stops working for fresh rotations
-	// immediately, is remembered for reuse detection, and gets a short
-	// in-memory idempotency grace window for concurrent refreshes.
 	grantClientID := grant.ClientID
-	st.recordRevokedRefreshLocked(hash, grant.ID, now)
-	if grant.AccessSHA256 != "" {
-		delete(st.grantsByAccess, grant.AccessSHA256)
+	confidential := st.clients[grantClientID].isConfidential()
+	returnedRefresh := refresh
+	if !confidential {
+		newRefresh, err := randomOpaqueToken()
+		if err != nil {
+			st.mu.Unlock()
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "random source unavailable")
+			return
+		}
+		returnedRefresh = newRefresh
+	}
+	// Preserve unexpired previous access tokens (bounded to oauthMaxExtraAccess)
+	// so concurrent refreshes from multi-worker / multi-tab cloud clients do
+	// not ping-pong invalidate each other's in-flight access tokens.
+	if grant.AccessSHA256 != "" && grant.AccessExpiresAt > now {
+		kept := make([]oauthAccessToken, 0, oauthMaxExtraAccess)
+		for _, ea := range grant.ExtraAccess {
+			if ea.ExpiresAt > now && ea.SHA256 != "" && ea.SHA256 != grant.AccessSHA256 {
+				kept = append(kept, ea)
+			}
+		}
+		kept = append(kept, oauthAccessToken{
+			SHA256:    grant.AccessSHA256,
+			ExpiresAt: grant.AccessExpiresAt,
+		})
+		if len(kept) > oauthMaxExtraAccess {
+			kept = kept[len(kept)-oauthMaxExtraAccess:]
+		}
+		grant.ExtraAccess = kept
 	}
 	grant.AccessSHA256 = hashToken(access)
 	grant.AccessExpiresAt = now + int64(oauthAccessTTL.Seconds())
-	grant.RefreshSHA256 = hashToken(newRefresh)
 	grant.RefreshesAt = oauthGrantExpiresAt(now, grant.effectiveTTLDays())
 	grant.LastUsedAt = now
-	st.putGrantLocked(grant)
-	// A fresh rotation supersedes any earlier grace entry for this grant:
-	// the client has already received and used the newer refresh token.
-	for rh, gr := range st.refreshGrace {
-		if gr.GrantID == grant.ID {
-			delete(st.refreshGrace, rh)
+	if !confidential {
+		// Public client (RFC 9700 §4.14.2): rotate refresh token and remember
+		// the previous hash for replay detection, with an in-memory idempotency
+		// grace window (oauthRefreshGraceTTL) to absorb concurrent refreshes.
+		st.recordRevokedRefreshLocked(hash, grant.ID, now)
+		grant.RefreshSHA256 = hashToken(returnedRefresh)
+		for rh, gr := range st.refreshGrace {
+			if gr.GrantID == grant.ID {
+				delete(st.refreshGrace, rh)
+			}
 		}
+		st.refreshGrace[hash] = &oauthRefreshGrace{
+			GrantID:      grant.ID,
+			ClientID:     grantClientID,
+			Resource:     resource,
+			AccessToken:  access,
+			RefreshToken: returnedRefresh,
+			AccessExpAt:  grant.AccessExpiresAt,
+			GraceUntil:   now + int64(oauthRefreshGraceTTL.Seconds()),
+		}
+		st.pruneRefreshGraceLocked(now)
 	}
-	st.refreshGrace[hash] = &oauthRefreshGrace{
-		GrantID:      grant.ID,
-		ClientID:     grantClientID,
-		Resource:     resource,
-		AccessToken:  access,
-		RefreshToken: newRefresh,
-		AccessExpAt:  grant.AccessExpiresAt,
-		GraceUntil:   now + int64(oauthRefreshGraceTTL.Seconds()),
-	}
-	st.pruneRefreshGraceLocked(now)
+	st.putGrantLocked(grant)
 	st.saveLocked()
 	st.mu.Unlock()
 
@@ -1765,7 +1870,7 @@ func (s *server) oauthTokenRefresh(w http.ResponseWriter, r *http.Request) {
 		"access_token":  access,
 		"token_type":    "Bearer",
 		"expires_in":    int(oauthAccessTTL.Seconds()),
-		"refresh_token": newRefresh,
+		"refresh_token": returnedRefresh,
 		"scope":         "",
 	})
 }
@@ -1837,8 +1942,17 @@ func (s *server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	for id, g := range st.grants {
-		if subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 ||
-			subtle.ConstantTimeCompare([]byte(g.RefreshSHA256), []byte(hash)) == 1 {
+		matched := subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(g.RefreshSHA256), []byte(hash)) == 1
+		if !matched {
+			for _, ea := range g.ExtraAccess {
+				if subtle.ConstantTimeCompare([]byte(ea.SHA256), []byte(hash)) == 1 {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			revokeIfOwned(id, g)
 			break
 		}
@@ -1874,11 +1988,17 @@ func (s *server) oauthAuthenticateBearer(token string) (string, bool) {
 	defer st.mu.Unlock()
 	st.pruneThrottledLocked(30 * time.Second)
 	now := time.Now().Unix()
-	if g := st.grantsByAccess[hash]; g != nil &&
-		subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 &&
-		g.AccessExpiresAt > now {
-		g.LastUsedAt = now
-		return g.ClientID, true
+	if g := st.grantsByAccess[hash]; g != nil {
+		if subtle.ConstantTimeCompare([]byte(g.AccessSHA256), []byte(hash)) == 1 && g.AccessExpiresAt > now {
+			g.LastUsedAt = now
+			return g.ClientID, true
+		}
+		for _, ea := range g.ExtraAccess {
+			if subtle.ConstantTimeCompare([]byte(ea.SHA256), []byte(hash)) == 1 && ea.ExpiresAt > now {
+				g.LastUsedAt = now
+				return g.ClientID, true
+			}
+		}
 	}
 	return "", false
 }

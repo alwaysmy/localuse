@@ -136,7 +136,7 @@ trace at all. Events are `oauth_register`, `oauth_authorize`, `oauth_token` and
 | `csrf_expired` | Consent POST rejected because the pending CSRF token is missing or expired |
 | `consent_shown` / `code_issued` | Consent page served / authorization code issued |
 | `pairing_rejected` / `pairing_locked` | Wrong pairing code / lockout after 6 failures |
-| `token_issued` / `token_refreshed` / `token_refresh_grace` | Code exchanged / refresh token rotated / concurrent refresh served idempotently within the 20s in-memory grace window |
+| `token_issued` / `token_refreshed` / `token_refresh_grace` | Code exchanged / access token refreshed (stable refresh token for confidential clients; rotated with 5m in-memory idempotency grace window for public clients, with overlapping access-token validity) / concurrent refresh served idempotently within the grace window |
 | `mixed_client_auth`, `invalid_client_auth` | Client authentication rejected (mixed Basic+form credentials, wrong `client_secret`, or mismatched `token_endpoint_auth_method`) |
 | `code_replay`, `refresh_replay` | Reuse detected; the grant was revoked |
 | `missing_parameters`, `missing_refresh_token`, `unsupported_grant_type` | Token request rejected due to missing parameters or unsupported `grant_type` |

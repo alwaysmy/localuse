@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -787,5 +788,204 @@ func TestOAuthAuthorizeStateLengthLimit(t *testing.T) {
 	}
 	if rec := makeReq(strings.Repeat("b", 512)); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for 512-byte state, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOAuthConfidentialStableRefreshAndOverlappingAccess(t *testing.T) {
+	s := newOAuthTestServer(t)
+	redirectURI := "https://client.example.com/cb"
+	clientID, secret := registerClientWithMethod(t, s, "client_secret_post")
+	verifier, challenge := pkcePair()
+	code := issueAuthCodeForClient(t, s, clientID, redirectURI, challenge, "")
+
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"client_secret": {secret},
+		"code_verifier": {verifier},
+	}.Encode()
+	tokRec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(tokForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("token exchange failed: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var tok1 struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tok1)
+
+	doRefresh := func(rt string) (string, string) {
+		t.Helper()
+		form := url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {rt},
+			"client_id":     {clientID},
+			"client_secret": {secret},
+		}.Encode()
+		rec := oauthRequest(t, s, http.MethodPost, "/oauth/token", []byte(form), map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("refresh failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.AccessToken, out.RefreshToken
+	}
+
+	// Multiple refreshes with the same refresh_token succeed without rotation or replay revocation.
+	access2, refresh2 := doRefresh(tok1.RefreshToken)
+	access3, refresh3 := doRefresh(tok1.RefreshToken)
+	if refresh2 != tok1.RefreshToken || refresh3 != tok1.RefreshToken {
+		t.Fatalf("expected stable refresh token for confidential client: got %q and %q vs %q", refresh2, refresh3, tok1.RefreshToken)
+	}
+	if access2 == tok1.AccessToken || access3 == access2 {
+		t.Fatalf("expected fresh access tokens on each refresh")
+	}
+
+	// Overlapping access tokens remain valid concurrently (no multi-worker ping-pong).
+	for i, tok := range []string{tok1.AccessToken, access2, access3} {
+		if cid, ok := s.oauthAuthenticateBearer(tok); !ok || cid != clientID {
+			t.Fatalf("access token %d should remain valid concurrently", i+1)
+		}
+	}
+
+	// Revoking an older overlapping access token revokes the entire grant and all access tokens.
+	revForm := url.Values{
+		"token":         {tok1.AccessToken},
+		"client_id":     {clientID},
+		"client_secret": {secret},
+	}.Encode()
+	revRec := oauthRequest(t, s, http.MethodPost, "/oauth/revoke", []byte(revForm), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("revoke failed: %d", revRec.Code)
+	}
+	for i, tok := range []string{tok1.AccessToken, access2, access3} {
+		if _, ok := s.oauthAuthenticateBearer(tok); ok {
+			t.Fatalf("access token %d should be invalid after revoke", i+1)
+		}
+	}
+}
+
+func TestOAuthPreviouslyAuthorizedClientSurvivesGrantRevocationAndReload(t *testing.T) {
+	s := newOAuthTestServer(t)
+
+	// Issue a real grant via fullOAuthFlow so LastGrantAt is recorded.
+	authCID, _, _, _, _ := fullOAuthFlow(t, s, "relink-client")
+	probeCID, _ := registerClientWithMethod(t, s, "none")
+
+	st := s.oauthStoreRef()
+	st.mu.Lock()
+	oldTs := time.Now().Add(-48 * time.Hour).Unix()
+	st.clients[authCID].CreatedAt = oldTs
+	st.clients[probeCID].CreatedAt = oldTs
+	if st.clients[authCID].LastGrantAt == 0 {
+		st.mu.Unlock()
+		t.Fatal("expected LastGrantAt to be set after grant issuance")
+	}
+	// Delete the grant to simulate revocation/expiry.
+	for id, g := range st.grants {
+		if g.ClientID == authCID {
+			st.deleteGrantLocked(id)
+		}
+	}
+	st.pruneLocked()
+	st.saveLocked()
+	_, authStillThere := st.clients[authCID]
+	_, probeStillThere := st.clients[probeCID]
+	st.mu.Unlock()
+
+	if !authStillThere {
+		t.Fatal("previously-authorized client should survive pruneLocked after grant deletion")
+	}
+	if probeStillThere {
+		t.Fatal("never-authorized >24h probe client should be pruned")
+	}
+
+	// Reload from disk and verify Re-link (/oauth/authorize) succeeds.
+	reloaded := newOAuthStore(st.file)
+	s.oauthMu.Lock()
+	s.oauth = reloaded
+	s.oauthMu.Unlock()
+
+	_, challenge2 := pkcePair()
+	reloaded.mu.Lock()
+	authRedirect := reloaded.clients[authCID].RedirectURI[0]
+	reloaded.mu.Unlock()
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {authCID},
+		"redirect_uri":          {authRedirect},
+		"code_challenge":        {challenge2},
+		"code_challenge_method": {"S256"},
+	}
+	rec := oauthRequest(t, s, http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected Re-link /oauth/authorize 200 for previously-authorized client, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOAuthDCREvictionPrioritizesNeverAuthorizedProbes(t *testing.T) {
+	s := newOAuthTestServer(t)
+	st := s.oauthStoreRef()
+	now := time.Now().Unix()
+
+	st.mu.Lock()
+	// Seed an older inactive previously-authorized client and a newer never-authorized probe,
+	// plus active clients to reach oauthMaxClients.
+	st.clients["mcp_prev_auth"] = &oauthClient{
+		ClientID:    "mcp_prev_auth",
+		RedirectURI: []string{"https://client.example.com/cb"},
+		CreatedAt:   now - 7200,
+		LastGrantAt: now - 3600,
+	}
+	st.clients["mcp_probe_new"] = &oauthClient{
+		ClientID:    "mcp_probe_new",
+		RedirectURI: []string{"https://client.example.com/cb"},
+		CreatedAt:   now - 60,
+		LastGrantAt: 0,
+	}
+	for i := 0; i < oauthMaxClients-2; i++ {
+		cid := fmt.Sprintf("mcp_active_%d", i)
+		st.clients[cid] = &oauthClient{
+			ClientID:    cid,
+			RedirectURI: []string{"https://client.example.com/cb"},
+			CreatedAt:   now - 10,
+			LastGrantAt: now - 10,
+		}
+		st.putGrantLocked(&oauthGrant{
+			ID:            fmt.Sprintf("grant_%d", i),
+			ClientID:      cid,
+			RefreshSHA256: hashToken(cid),
+			RefreshesAt:   now + 3600,
+			CreatedAt:     now - 10,
+		})
+	}
+	st.mu.Unlock()
+
+	newCID, _ := registerClientWithMethod(t, s, "none")
+	if newCID == "" {
+		t.Fatal("expected new client registration to succeed")
+	}
+
+	st.mu.Lock()
+	_, prevAuthKept := st.clients["mcp_prev_auth"]
+	_, probeKept := st.clients["mcp_probe_new"]
+	st.mu.Unlock()
+
+	if !prevAuthKept {
+		t.Fatal("previously-authorized client should not be evicted before never-authorized probe")
+	}
+	if probeKept {
+		t.Fatal("never-authorized probe client should be evicted first at capacity")
 	}
 }
