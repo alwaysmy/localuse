@@ -2274,6 +2274,7 @@ const oauthConsentHTML = `<!DOCTYPE html>
   button { width: 100%; margin-top: 18px; padding: 12px; font-size: 15px; font-weight: 600; border: none; border-radius: 8px;
     background: #2563eb; color: #fff; cursor: pointer; }
   button:hover { background: #1d4ed8; }
+  button:disabled { background: #475569; cursor: not-allowed; opacity: 0.75; }
   .note { margin-top: 14px; font-size: 12px; color: #9ca3af; line-height: 1.6; }
 </style>
 </head>
@@ -2285,17 +2286,42 @@ const oauthConsentHTML = `<!DOCTYPE html>
     <div class="row"><div class="k">客户端</div><div class="v">{{.clientName}}</div></div>
     <div class="row"><div class="k">跳转地址</div><div class="v">{{.redirectURI}}</div></div>
     {{if .resource}}<div class="row"><div class="k">资源</div><div class="v">{{.resource}}</div></div>{{end}}
-    <form method="post" action="/oauth/authorize">
+    <form id="authz-form" method="post" action="/oauth/authorize">
       <input type="hidden" name="csrf" value="{{.csrf}}">
       <div class="row">
         <div class="k">6 位配对码（在「连接与概览」页面查看）</div>
         <input type="text" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus required>
       </div>
-      <button type="submit">授权并继续</button>
+      <button id="authz-submit" type="submit">授权并继续</button>
     </form>
     <div class="note">请在 localuse 控制台 /ui 的「连接与概览」→「OAuth 接入」中查看当前 6 位配对码。配对码有效期约 5 分钟，提交后即失效。</div>
   </div>
 </div>
+<script>
+(function(){
+  var form = document.getElementById('authz-form');
+  var btn = document.getElementById('authz-submit');
+  var submitted = false;
+  if (!form || !btn) return;
+  form.addEventListener('submit', function(e){
+    if (submitted) { e.preventDefault(); return; }
+    submitted = true;
+    btn.disabled = true;
+    btn.textContent = '正在授权并跳转，请勿重复点击…';
+    var code = form.querySelector('input[name="code"]');
+    if (code) code.readOnly = true;
+  });
+  window.addEventListener('pageshow', function(e){
+    if (e.persisted) {
+      submitted = false;
+      btn.disabled = false;
+      btn.textContent = '授权并继续';
+      var code = form.querySelector('input[name="code"]');
+      if (code) code.readOnly = false;
+    }
+  });
+})();
+</script>
 </body>
 </html>`
 
