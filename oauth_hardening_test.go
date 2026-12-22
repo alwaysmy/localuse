@@ -783,11 +783,14 @@ func TestOAuthAuthorizeStateLengthLimit(t *testing.T) {
 		return oauthRequest(t, s, http.MethodGet, "/oauth/authorize?"+q.Encode(), nil, nil)
 	}
 
-	if rec := makeReq(strings.Repeat("a", 513)); rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for 513-byte state, got %d: %s", rec.Code, rec.Body.String())
+	if rec := makeReq(strings.Repeat("a", 4097)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 4097-byte state, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if rec := makeReq(strings.Repeat("b", 512)); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for 512-byte state, got %d: %s", rec.Code, rec.Body.String())
+	if rec := makeReq(strings.Repeat("b", 1024)); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 1024-byte state, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := makeReq(strings.Repeat("c", 4096)); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 4096-byte state, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 
